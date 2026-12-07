@@ -6,3 +6,6 @@ dist-pkg/
 /pkg/
 /src/
 *.log
+
+# --- Build artifacts, caches and local files ---
+.env
