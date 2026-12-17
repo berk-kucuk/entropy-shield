@@ -1,7 +1,7 @@
 # Maintainer: Berk Kucuk <berkkucukk@proton.me>
 pkgname=entropy-shield
-pkgver=4.3.1
-pkgrel=2
+pkgver=4.4.0
+pkgrel=7
 pkgdesc="Modern Linux desktop privacy stack — Tor, DNSCrypt, I2P, Onion Server — for Maze Linux"
 arch=('any')
 url="https://github.com/berk-kucuk/entropy-shield"
@@ -25,6 +25,7 @@ optdepends=(
     'redsocks: transparent proxy support for I2P routing — AUR only'
     'obfs4proxy: Tor bridge pluggable transport (obfs4/meek-azure) — AUR only, prebuilt into the Maze ISO by tools/build-aur.sh'
     'bind: dig command for DNS leak tests'
+    'mullvad-vpn: Mullvad mode (or mullvad-vpn-bin) — AUR only'
     'firefox: isolated browser integration'
     'chromium: isolated browser integration'
 )
@@ -39,7 +40,7 @@ package() {
 
     # Application files
     install -dm755 "$pkgdir/opt/entropy-shield"
-    cp -RL --no-preserve=ownership core gui logos Fonts main.py \
+    cp -RL --no-preserve=ownership core gui logos main.py \
         "$pkgdir/opt/entropy-shield/"
     # The root daemon imports this tree: normalise modes so a developer's
     # umask (002 → group-writable) or a stray symlink never ends up in it.

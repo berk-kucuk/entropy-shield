@@ -7,13 +7,15 @@ from PyQt6.QtWidgets import (
     QSizePolicy, QFileDialog, QMessageBox, QComboBox, QGridLayout,
 )
 from PyQt6.QtCore import (
-    Qt, QRect, QRectF, QPropertyAnimation, QEasingCurve, pyqtSignal,
+    Qt, QRect, QRectF, QPropertyAnimation, QEasingCurve, pyqtSignal, QUrl,
 )
-from PyQt6.QtGui import QPainter, QColor
+from PyQt6.QtGui import QPainter, QColor, QDesktopServices
 
 from gui.themes import current as theme
-from gui.widgets import ToggleSwitch, paint_frost
+from gui.widgets import ToggleSwitch, paint_frost, paint_modal_backdrop
 from gui import icons
+from gui import i18n
+from gui.i18n import _ as _tr
 from core.config import cfg
 from core.daemon_client import DaemonClient, DaemonError
 import core.autostart as autostart
@@ -28,22 +30,22 @@ def _daemon_status() -> tuple[str, str]:
     try:
         client = DaemonClient.connect(timeout=2.0)
         client.close()
-        return ("●  Running",
-                "Privileged operations run in the root entropy-shield service "
-                "over a group-restricted socket — no pkexec or sudoers entry.")
+        return ("●  " + _tr("Running"),
+                _tr("Privileged operations run in the root entropy-shield service "
+                "over a group-restricted socket — no pkexec or sudoers entry."))
     except DaemonError as exc:
         if "group" in str(exc):
-            return ("●  No access",
-                    "The service is running, but your user is not in the "
-                    "'entropy-shield' group yet. Log out and back in after installing.")
-        return ("●  Not running",
-                "Start it with: sudo systemctl enable --now entropy-shield")
+            return ("●  " + _tr("No access"),
+                    _tr("The service is running, but your user is not in the "
+                    "'entropy-shield' group yet. Log out and back in after installing."))
+        return ("●  " + _tr("Not running"),
+                _tr("Start it with: sudo systemctl enable --now entropy-shield"))
 
 
 _ROUTE_ACTIONS = [
-    ("tor",    "Through Tor"),
-    ("direct", "Direct — bypass Tor"),
-    ("block",  "Block all traffic"),
+    ("tor",    _tr("Through Tor")),
+    ("direct", _tr("Direct — bypass Tor")),
+    ("block",  _tr("Block all traffic")),
 ]
 _USER_RE = re.compile(r"^(?:[0-9]{1,10}|[A-Za-z0-9_][A-Za-z0-9_.-]{0,31})$")
 
@@ -139,7 +141,7 @@ class SettingsPanel(QWidget):
         w.setFixedHeight(68)
         lay = QHBoxLayout(w)
         lay.setContentsMargins(20, 0, 16, 0)
-        title = QLabel("Settings")
+        title = QLabel(_tr("Settings"))
         title.setObjectName("panelTitle")
         close = QPushButton()
         close.setObjectName("settingsBtn")
@@ -157,9 +159,9 @@ class SettingsPanel(QWidget):
         self._tabs.addTab(self._scrollable(self._tab_tor()),          "Tor")
         self._tabs.addTab(self._scrollable(self._tab_dnscrypt()),     "DNSCrypt")
         self._tabs.addTab(self._scrollable(self._tab_i2p()),          "I2P")
-        self._tabs.addTab(self._scrollable(self._tab_onion_server()), "Onion")
-        self._tabs.addTab(self._scrollable(self._tab_routing()),      "Routing")
-        self._tabs.addTab(self._scrollable(self._tab_general()),      "General")
+        self._tabs.addTab(self._scrollable(self._tab_onion_server()), _tr("Onion"))
+        self._tabs.addTab(self._scrollable(self._tab_routing()),      _tr("Routing"))
+        self._tabs.addTab(self._scrollable(self._tab_general()),      _tr("General"))
         return self._tabs
 
     def _build_footer(self) -> QWidget:
@@ -167,10 +169,10 @@ class SettingsPanel(QWidget):
         w.setFixedHeight(70)
         lay = QHBoxLayout(w)
         lay.setContentsMargins(20, 10, 20, 10)
-        save  = QPushButton("Save changes")
+        save  = QPushButton(_tr("Save changes"))
         save.setObjectName("saveBtn")
         save.clicked.connect(self._on_save)
-        close = QPushButton("Cancel")
+        close = QPushButton(_tr("Cancel"))
         close.setObjectName("closeBtn")
         close.clicked.connect(self.close_panel)
         lay.addWidget(save)
@@ -250,25 +252,25 @@ class SettingsPanel(QWidget):
         self._bridge_lines.setFixedHeight(80)
         self._bridge_lines.setObjectName("bridgeLines")
 
-        lay.addWidget(self._section("TOR NETWORK"))
-        lay.addLayout(self._row("Trans Port", self._tor_trans))
-        lay.addLayout(self._row("DNS Port", self._tor_dns))
-        lay.addLayout(self._row("SOCKS Port", self._tor_socks))
+        lay.addWidget(self._section(_tr("TOR NETWORK")))
+        lay.addLayout(self._row(_tr("Trans Port"), self._tor_trans))
+        lay.addLayout(self._row(_tr("DNS Port"), self._tor_dns))
+        lay.addLayout(self._row(_tr("SOCKS Port"), self._tor_socks))
         lay.addSpacing(8)
-        lay.addWidget(self._section("EXIT POLICY"))
-        lay.addLayout(self._row("Exit Nodes", self._tor_exit))
-        lay.addLayout(self._row("Strict Nodes", self._tor_strict))
+        lay.addWidget(self._section(_tr("EXIT POLICY")))
+        lay.addLayout(self._row(_tr("Exit Nodes"), self._tor_exit))
+        lay.addLayout(self._row(_tr("Strict Nodes"), self._tor_strict))
         lay.addSpacing(8)
-        lay.addWidget(self._section("BRIDGES (Censorship Circumvention)"))
-        lay.addLayout(self._row("Use Bridges", self._bridge_enabled))
-        lay.addLayout(self._row("Transport", self._bridge_transport))
-        lbl_b = QLabel("Bridge Lines")
+        lay.addWidget(self._section(_tr("BRIDGES (Censorship Circumvention)")))
+        lay.addLayout(self._row(_tr("Use Bridges"), self._bridge_enabled))
+        lay.addLayout(self._row(_tr("Transport"), self._bridge_transport))
+        lbl_b = QLabel(_tr("Bridge Lines"))
         lbl_b.setObjectName("settingLabel")
         lay.addWidget(lbl_b)
         lay.addWidget(self._bridge_lines)
         lay.addSpacing(8)
-        lay.addWidget(self._section("ADVANCED"))
-        lay.addLayout(self._row("Control Port", self._tor_ctrl))
+        lay.addWidget(self._section(_tr("ADVANCED")))
+        lay.addLayout(self._row(_tr("Control Port"), self._tor_ctrl))
         lay.addStretch()
         return w
 
@@ -283,13 +285,13 @@ class SettingsPanel(QWidget):
         self._dns_nolog   = ToggleSwitch(checked=True)
         self._dns_nofilter = ToggleSwitch(checked=True)
 
-        lay.addWidget(self._section("DNSCRYPT PROXY"))
-        lay.addLayout(self._row("Listen Port", self._dns_port))
+        lay.addWidget(self._section(_tr("DNSCRYPT PROXY")))
+        lay.addLayout(self._row(_tr("Listen Port"), self._dns_port))
         lay.addSpacing(8)
-        lay.addWidget(self._section("SERVER FILTERS"))
-        lay.addLayout(self._row("Require DNSSEC", self._dns_dnssec))
-        lay.addLayout(self._row("No-Log Only", self._dns_nolog))
-        lay.addLayout(self._row("No-Filter Only", self._dns_nofilter))
+        lay.addWidget(self._section(_tr("SERVER FILTERS")))
+        lay.addLayout(self._row(_tr("Require DNSSEC"), self._dns_dnssec))
+        lay.addLayout(self._row(_tr("No-Log Only"), self._dns_nolog))
+        lay.addLayout(self._row(_tr("No-Filter Only"), self._dns_nofilter))
         lay.addStretch()
         return w
 
@@ -303,12 +305,12 @@ class SettingsPanel(QWidget):
         self._i2p_socks = self._spinbox()
         self._i2p_bw    = self._spinbox(lo=0)
 
-        lay.addWidget(self._section("I2P DAEMON"))
-        lay.addLayout(self._row("HTTP Proxy Port", self._i2p_http))
-        lay.addLayout(self._row("SOCKS Port", self._i2p_socks))
+        lay.addWidget(self._section(_tr("I2P DAEMON")))
+        lay.addLayout(self._row(_tr("HTTP Proxy Port"), self._i2p_http))
+        lay.addLayout(self._row(_tr("SOCKS Port"), self._i2p_socks))
         lay.addSpacing(8)
-        lay.addWidget(self._section("BANDWIDTH"))
-        lay.addLayout(self._row("Max KB/s  (0=∞)", self._i2p_bw))
+        lay.addWidget(self._section(_tr("BANDWIDTH")))
+        lay.addLayout(self._row(_tr("Max KB/s  (0=∞)"), self._i2p_bw))
         lay.addStretch()
         return w
 
@@ -323,8 +325,8 @@ class SettingsPanel(QWidget):
 
         # Directory picker: QLineEdit + Browse button side by side
         self._onion_serve_dir = QLineEdit()
-        self._onion_serve_dir.setPlaceholderText("Default: your Public folder (~/Public)")
-        browse_btn = QPushButton("Browse")
+        self._onion_serve_dir.setPlaceholderText(_tr("Default: your Public folder (~/Public)"))
+        browse_btn = QPushButton(_tr("Browse"))
         browse_btn.setObjectName("closeBtn")
         browse_btn.setFixedWidth(72)
         browse_btn.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -337,18 +339,18 @@ class SettingsPanel(QWidget):
         dir_lay.addWidget(self._onion_serve_dir)
         dir_lay.addWidget(browse_btn)
 
-        lay.addWidget(self._section("ONION HTTP SERVER"))
-        lay.addLayout(self._row("Serve Directory", dir_widget))
-        lay.addLayout(self._row("Local HTTP Port", self._onion_local_port))
-        lay.addLayout(self._row("Onion Port", self._onion_hs_port))
+        lay.addWidget(self._section(_tr("ONION HTTP SERVER")))
+        lay.addLayout(self._row(_tr("Serve Directory"), dir_widget))
+        lay.addLayout(self._row(_tr("Local HTTP Port"), self._onion_local_port))
+        lay.addLayout(self._row(_tr("Onion Port"), self._onion_hs_port))
 
         lay.addSpacing(6)
         for text in (
-            "Serves a folder over a built-in HTTP server and publishes it as a "
-            "Tor onion service. Turning this on also turns on Tor.",
-            "Leave the folder blank to share your Public folder. Your home "
-            "folder itself is never shared — it holds keys and passwords.",
-            "Your .onion address appears in the activity log after connecting.",
+            _tr("Serves a folder over a built-in HTTP server and publishes it as a "
+            "Tor onion service. Turning this on also turns on Tor."),
+            _tr("Leave the folder blank to share your Public folder. Your home "
+            "folder itself is never shared — it holds keys and passwords."),
+            _tr("Your .onion address appears in the activity log after connecting."),
         ):
             lay.addWidget(self._hint(text))
         lay.addStretch()
@@ -361,16 +363,16 @@ class SettingsPanel(QWidget):
         lay.setSpacing(10)
 
         self._routing_enabled = ToggleSwitch(checked=False)
-        lay.addWidget(self._section("PER-APP ROUTING"))
-        lay.addLayout(self._row("Enable rules", self._routing_enabled))
+        lay.addWidget(self._section(_tr("PER-APP ROUTING")))
+        lay.addLayout(self._row(_tr("Enable rules"), self._routing_enabled))
         lay.addWidget(self._hint(
-            "Rules match the Linux user an app runs as. Give an app its own "
+            _tr("Rules match the Linux user an app runs as. Give an app its own "
             "user (for example: sudo -u steam steam) to route it separately. "
-            "Rules apply while Tor is connected."))
+            "Rules apply while Tor is connected.")))
 
         # ── add-rule form ──────────────────────────────────────
         lay.addSpacing(4)
-        lay.addWidget(self._section("ADD A RULE"))
+        lay.addWidget(self._section(_tr("ADD A RULE")))
         form = QFrame()
         form.setObjectName("formCard")
         g = QGridLayout(form)
@@ -384,11 +386,11 @@ class SettingsPanel(QWidget):
             return l
 
         self._rule_name = QLineEdit()
-        self._rule_name.setPlaceholderText("App name, e.g. Steam")
+        self._rule_name.setPlaceholderText(_tr("App name, e.g. Steam"))
 
         self._rule_user = QComboBox()
         self._rule_user.setEditable(True)
-        self._rule_user.lineEdit().setPlaceholderText("username or UID")
+        self._rule_user.lineEdit().setPlaceholderText(_tr("username or UID"))
         for name, uid in _local_users():
             self._rule_user.addItem(f"{name}  (uid {uid})", name)
         self._rule_user.setCurrentIndex(-1)
@@ -402,16 +404,16 @@ class SettingsPanel(QWidget):
         self._rule_error.setWordWrap(True)
         self._rule_error.hide()
 
-        add_btn = QPushButton("Add rule")
+        add_btn = QPushButton(_tr("Add rule"))
         add_btn.setObjectName("saveBtn")
         add_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         add_btn.clicked.connect(self._add_routing_rule)
 
-        g.addWidget(_lbl("App"),     0, 0)
+        g.addWidget(_lbl(_tr("App")),     0, 0)
         g.addWidget(self._rule_name, 0, 1)
-        g.addWidget(_lbl("Runs as"), 1, 0)
+        g.addWidget(_lbl(_tr("Runs as")), 1, 0)
         g.addWidget(self._rule_user, 1, 1)
-        g.addWidget(_lbl("Traffic"), 2, 0)
+        g.addWidget(_lbl(_tr("Traffic")), 2, 0)
         g.addWidget(self._rule_action, 2, 1)
         g.addWidget(self._rule_error, 3, 0, 1, 2)
         g.addWidget(add_btn, 4, 1, alignment=Qt.AlignmentFlag.AlignRight)
@@ -420,7 +422,7 @@ class SettingsPanel(QWidget):
 
         # ── rule list ──────────────────────────────────────────
         lay.addSpacing(4)
-        lay.addWidget(self._section("RULES"))
+        lay.addWidget(self._section(_tr("RULES")))
         self._rules_box = QVBoxLayout()
         self._rules_box.setSpacing(6)
         lay.addLayout(self._rules_box)
@@ -439,7 +441,7 @@ class SettingsPanel(QWidget):
         who = self._rule_user_value()
         if not _USER_RE.match(who):
             self._rule_error.setText(
-                "Choose a user from the list, or type a username / numeric UID.")
+                _tr("Choose a user from the list, or type a username / numeric UID."))
             self._rule_error.show()
             return
         self._rule_error.hide()
@@ -464,7 +466,7 @@ class SettingsPanel(QWidget):
                 item.widget().deleteLater()
         if not self._routing_rules:
             self._rules_box.addWidget(self._hint(
-                "No rules yet — every app follows the active privacy layers."))
+                _tr("No rules yet — every app follows the active privacy layers.")))
             return
         labels = dict(_ROUTE_ACTIONS)
         for rule in self._routing_rules:
@@ -486,7 +488,7 @@ class SettingsPanel(QWidget):
             rm.setObjectName("iconBtn")
             rm.setIcon(icons.icon("x", theme()["text_muted"]))
             rm.setIconSize(icons.qsize(14))
-            rm.setToolTip("Remove rule")
+            rm.setToolTip(_tr("Remove rule"))
             rm.setCursor(Qt.CursorShape.PointingHandCursor)
             rm.clicked.connect(lambda _=False, who=rule["uid_or_user"]: self._remove_routing_rule(who))
             h.addWidget(rm, alignment=Qt.AlignmentFlag.AlignVCenter)
@@ -495,7 +497,7 @@ class SettingsPanel(QWidget):
     def _browse_serve_dir(self) -> None:
         current = self._onion_serve_dir.text().strip() or ""
         path = QFileDialog.getExistingDirectory(
-            self, "Select directory to serve", current or "")
+            self, _tr("Select directory to serve"), current or "")
         if path:
             self._onion_serve_dir.setText(path)
 
@@ -504,10 +506,6 @@ class SettingsPanel(QWidget):
         lay = QVBoxLayout(w)
         lay.setContentsMargins(20, 16, 20, 16)
         lay.setSpacing(14)
-
-        self._theme_combo = QComboBox()
-        self._theme_combo.addItems(["OLED", "Light", "Binary", "Circuit", "Pixel"])
-        self._theme_combo.setFixedWidth(110)
 
         self._kill_switch_toggle    = ToggleSwitch(checked=True)
         self._auto_connect_toggle   = ToggleSwitch(checked=False)
@@ -518,13 +516,13 @@ class SettingsPanel(QWidget):
         self._update_check_toggle   = ToggleSwitch(checked=True)
         self._circuit_renewal_spin  = self._spinbox(lo=0, hi=120)
         self._circuit_renewal_spin.setFixedWidth(80)
-        self._circuit_renewal_spin.setToolTip("0 = disabled. Tor renews identity every N minutes.")
+        self._circuit_renewal_spin.setToolTip(_tr("0 = disabled. Tor renews identity every N minutes."))
         self._mac_toggle            = ToggleSwitch(checked=False)
         self._doh_block_toggle      = ToggleSwitch(checked=True)
 
         self._daemon_state = QLabel()
         self._daemon_state.setObjectName("settingValue")
-        recheck = QPushButton("Re-check")
+        recheck = QPushButton(_tr("Re-check"))
         recheck.setObjectName("ghostBtn")
         recheck.setCursor(Qt.CursorShape.PointingHandCursor)
         recheck.clicked.connect(self._on_auth_toggled)
@@ -538,36 +536,53 @@ class SettingsPanel(QWidget):
         self._daemon_detail = self._hint("")
         self._refresh_auth_btn()
 
-        lay.addWidget(self._section("APPEARANCE"))
-        lay.addLayout(self._row("Theme", self._theme_combo))
+        lay.addWidget(self._section(_tr("APPEARANCE")))
+
+        self._lang_combo = QComboBox()
+        self._lang_combo.addItem(_tr("System default"), i18n.SYSTEM)
+        for code, native in i18n.LANGUAGES:
+            self._lang_combo.addItem(native, code)
+        self._lang_combo.setMaxVisibleItems(len(i18n.LANGUAGES) + 1)
+        self._lang_combo.setFixedWidth(170)
+        lay.addLayout(self._row(_tr("Language"), self._lang_combo))
+        lay.addWidget(self._hint(
+            _tr("A new language applies the next time Entropy Shield opens.")))
+        lay.addWidget(self._hint(
+            _tr("Spotted a wrong or awkward translation? Please let us know — every report helps.")))
+        report = QPushButton(_tr("Report a translation issue"))
+        report.setObjectName("ghostBtn")
+        report.setCursor(Qt.CursorShape.PointingHandCursor)
+        report.setToolTip(_tr("Opens GitHub in your default browser, not through Tor."))
+        report.clicked.connect(lambda: QDesktopServices.openUrl(QUrl(i18n.issue_url())))
+        lay.addWidget(report, alignment=Qt.AlignmentFlag.AlignLeft)
         lay.addSpacing(8)
-        lay.addWidget(self._section("BEHAVIOUR"))
-        lay.addLayout(self._row("Kill Switch",      self._kill_switch_toggle))
-        lay.addLayout(self._row("Auto-Connect",     self._auto_connect_toggle))
-        lay.addLayout(self._row("Start on Login",   self._autostart_toggle))
-        lay.addLayout(self._row("Auto-Reconnect",   self._auto_reconnect_toggle))
-        lay.addLayout(self._row("Reconnect Delay",  self._reconnect_delay))
-        lay.addLayout(self._row("Update Check",        self._update_check_toggle))
-        lay.addLayout(self._row("Circuit Renewal (min)", self._circuit_renewal_spin))
+        lay.addWidget(self._section(_tr("BEHAVIOUR")))
+        lay.addLayout(self._row(_tr("Kill Switch"),      self._kill_switch_toggle))
+        lay.addLayout(self._row(_tr("Auto-Connect"),     self._auto_connect_toggle))
+        lay.addLayout(self._row(_tr("Start on Login"),   self._autostart_toggle))
+        lay.addLayout(self._row(_tr("Auto-Reconnect"),   self._auto_reconnect_toggle))
+        lay.addLayout(self._row(_tr("Reconnect Delay"),  self._reconnect_delay))
+        lay.addLayout(self._row(_tr("Update Check"),        self._update_check_toggle))
+        lay.addLayout(self._row(_tr("Circuit Renewal (min)"), self._circuit_renewal_spin))
         lay.addSpacing(8)
-        lay.addWidget(self._section("PRIVACY"))
-        lay.addLayout(self._row("MAC Randomize",    self._mac_toggle))
-        lay.addLayout(self._row("Block DoH",        self._doh_block_toggle))
+        lay.addWidget(self._section(_tr("PRIVACY")))
+        lay.addLayout(self._row(_tr("MAC Randomize"),    self._mac_toggle))
+        lay.addLayout(self._row(_tr("Block DoH"),        self._doh_block_toggle))
         lay.addSpacing(8)
-        lay.addWidget(self._section("PRIVILEGE"))
-        lay.addLayout(self._row("Service", daemon_box))
+        lay.addWidget(self._section(_tr("PRIVILEGE")))
+        lay.addLayout(self._row(_tr("Service"), daemon_box))
         lay.addWidget(self._daemon_detail)
 
         lay.addSpacing(6)
-        lay.addWidget(self._section("ABOUT THESE OPTIONS"))
+        lay.addWidget(self._section(_tr("ABOUT THESE OPTIONS")))
         for text in (
-            "Kill Switch — if a privacy service drops, disconnect everything at once.",
-            "Auto-Reconnect — after a kill-switch event, reconnect after the delay.",
-            "Update Check — once per session, through Tor, after the first Tor connect.",
-            "Circuit Renewal — request a new Tor identity every N minutes (0 = off).",
-            "MAC Randomize — random interface MAC on connect, restored on disconnect.",
-            "Block DoH — in DNSCrypt-only mode, block DNS-over-HTTPS/TLS/QUIC so "
-            "apps cannot bypass dnscrypt-proxy.",
+            _tr("Kill Switch — if a privacy service drops, disconnect everything at once."),
+            _tr("Auto-Reconnect — after a kill-switch event, reconnect after the delay."),
+            _tr("Update Check — once per session, through Tor, after the first Tor connect."),
+            _tr("Circuit Renewal — request a new Tor identity every N minutes (0 = off)."),
+            _tr("MAC Randomize — random interface MAC on connect, restored on disconnect."),
+            _tr("Block DoH — in DNSCrypt-only mode, block DNS-over-HTTPS/TLS/QUIC so "
+            "apps cannot bypass dnscrypt-proxy."),
         ):
             lay.addWidget(self._hint(text))
         lay.addStretch()
@@ -619,8 +634,7 @@ class SettingsPanel(QWidget):
         self._rule_error.hide()
         self._render_rules()
 
-        theme_map = {"oled": 0, "dark": 0, "light": 1, "binary": 2, "circuit": 3, "pixel": 4}
-        self._theme_combo.setCurrentIndex(theme_map.get(cfg().get("theme"), 0))
+        self._lang_combo.setCurrentIndex(max(0, self._lang_combo.findData(cfg().get("language"))))
         self._kill_switch_toggle.setChecked(cfg().get("kill_switch"),   silent=True)
         self._auto_connect_toggle.setChecked(cfg().get("auto_connect"), silent=True)
         self._autostart_toggle.setChecked(autostart.is_enabled(),       silent=True)
@@ -658,14 +672,15 @@ class SettingsPanel(QWidget):
         seen: dict[int, str] = {}
         for name, port in named.items():
             if port in seen:
-                return f"Port conflict: {name} and {seen[port]} both use port {port}."
+                return _tr("Port conflict: {first} and {second} both use port {port}.",
+                           first=name, second=seen[port], port=port)
             seen[port] = name
         return None
 
     def _on_save(self) -> None:
         conflict = self._validate_ports()
         if conflict:
-            QMessageBox.warning(self, "Port Conflict", conflict)
+            QMessageBox.warning(self, _tr("Port Conflict"), conflict)
             return
 
         cfg().set("tor", "trans_port",   self._tor_trans.value())
@@ -701,9 +716,8 @@ class SettingsPanel(QWidget):
         cfg().set("onion_server", "local_port", self._onion_local_port.value())
         cfg().set("onion_server", "hs_port",    self._onion_hs_port.value())
 
-        theme_names = ["oled", "light", "binary", "circuit", "pixel"]
-        theme_name  = theme_names[self._theme_combo.currentIndex()]
-        cfg().set("theme", theme_name)
+        cfg().set("theme", "oled")
+        cfg().set("language", self._lang_combo.currentData())
         cfg().set("kill_switch",  self._kill_switch_toggle.isChecked())
         cfg().set("auto_connect", self._auto_connect_toggle.isChecked())
         cfg().set("autostart",    self._autostart_toggle.isChecked())
@@ -729,9 +743,7 @@ class SettingsPanel(QWidget):
     def paintEvent(self, _e) -> None:
         # Frosted modal: the blurred window backdrop, dimmed, behind the card.
         p = QPainter(self)
-        paint_frost(p, self, QRectF(self.rect()))
-        p.fillRect(self.rect(),
-                   QColor(0, 0, 0, 120) if theme()["dark"] else QColor(0, 0, 0, 70))
+        paint_modal_backdrop(p, self)
 
     def mousePressEvent(self, e) -> None:
         if not self._card.geometry().contains(e.pos()):

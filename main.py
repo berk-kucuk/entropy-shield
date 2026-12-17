@@ -70,7 +70,12 @@ def main() -> None:
             os.environ["QT_QPA_PLATFORM"] = "xcb"
 
     from PyQt6.QtWidgets import QApplication
-    from PyQt6.QtGui import QFontDatabase
+    from PyQt6.QtCore import Qt
+    # The language is fixed before any window module is imported: some of them
+    # build their label tables at import time.
+    from core.config import cfg
+    from gui import i18n
+    lang = i18n.set_language(i18n.resolve(cfg().get("language")))
     from gui.main_window import MainWindow
 
     # Start hidden in the system tray only (no visible window). Used by the
@@ -84,12 +89,14 @@ def main() -> None:
     # the stylesheet and does not follow the button's shape.
     app.setStyle("Fusion")
     app.setApplicationName("Entropy Shield")
+    # Tie the windows to entropy-shield.desktop: on Wayland this is the app_id
+    # the dock matches against its pinned launcher (and KDE uses it on X11 too).
+    # Without it the open window showed up as a second, separate dock icon.
+    app.setDesktopFileName("entropy-shield")
+    if i18n.is_rtl(lang):
+        app.setLayoutDirection(Qt.LayoutDirection.RightToLeft)
     # Keep running in the tray even when the main window is hidden/closed.
     app.setQuitOnLastWindowClosed(False)
-
-    _font_path = os.path.join(os.path.dirname(__file__), "Fonts", "Pixeled.ttf")
-    if os.path.exists(_font_path):
-        QFontDatabase.addApplicationFont(_font_path)
 
     w = MainWindow()
     if not start_hidden:

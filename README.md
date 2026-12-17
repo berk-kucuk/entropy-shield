@@ -50,7 +50,7 @@ No more editing `torrc` by hand, writing nftables rules, or restarting systemd s
 - [Features](#features)
 - [Privacy Layers](#privacy-layers)
 - [Run Any App Through Tor](#run-any-app-through-tor)
-- [Themes](#themes)
+- [Theme](#theme)
 - [Requirements](#requirements)
 - [Installation](#installation)
 - [Usage](#usage)
@@ -62,7 +62,7 @@ No more editing `torrc` by hand, writing nftables rules, or restarting systemd s
 
 ## Screenshots
 
-Every theme is monochrome frosted glass over an animated backdrop — the blur is
+The OLED theme is monochrome frosted glass over an animated backdrop — the blur is
 rendered inside the window, so it looks the same on every desktop. Colour is
 reserved for meaning: each privacy layer's icon, and the status title (green
 when protected, red when not). Icons: [Lucide](https://lucide.dev) (ISC) and
@@ -73,38 +73,6 @@ when protected, red when not). Icons: [Lucide](https://lucide.dev) (ISC) and
 
 <div align="center">
 <img src="screenshots/oled.png" alt="Entropy Shield OLED Theme - Tor Privacy GUI Linux" width="520" />
-</div>
-
-<br/>
-
-### Light — White frosted glass
-
-<div align="center">
-<img src="screenshots/light.png" alt="Entropy Shield Light Theme" width="520" />
-</div>
-
-<br/>
-
-### Binary — Black glass over live binary rain, monospace type
-
-<div align="center">
-<img src="screenshots/binary.png" alt="Entropy Shield Binary Theme" width="520" />
-</div>
-
-<br/>
-
-### Circuit — Black glass over PCB traces, CPU-chip status
-
-<div align="center">
-<img src="screenshots/circuit.png" alt="Entropy Shield Circuit Theme" width="520" />
-</div>
-
-<br/>
-
-### Pixel — Black glass, pixel blocks, Pixeled headings
-
-<div align="center">
-<img src="screenshots/pixel.png" alt="Entropy Shield Pixel Theme" width="520" />
 </div>
 
 <br/>
@@ -125,6 +93,7 @@ when protected, red when not). Icons: [Lucide](https://lucide.dev) (ISC) and
 | **Automatic firewall** | nftables/iptables rules applied and removed automatically |
 | **IPv6 leak protection** | Full `ip6` table blocks all IPv6 under Tor; DNSCrypt redirects IPv6 DNS |
 | **Tor hidden service** | Publish any local directory as a `.onion` address |
+| **Mullvad mode** | Drive the Mullvad VPN app (account, location, lockdown) from Entropy Shield instead of the Tor layers |
 | **Run any app through Tor** | One app at a time, in a network namespace whose only way out is Tor — fail-closed, no root, works without connecting |
 | **Isolated privacy browsers** | A fresh browser that can only reach the internet through Tor; I2P browser pre-configured for I2P |
 | **Auto circuit renewal** | Tor identity rotates on a configurable timer with desktop notification |
@@ -139,7 +108,7 @@ when protected, red when not). Icons: [Lucide](https://lucide.dev) (ISC) and
 | **Leak test suite** | Tor exit, DNS leak, IPv6 leak, WebRTC, timezone, hostname checks |
 | **Privileged daemon** | Root systemd service; the GUI drives it over a group-restricted Unix socket (no pkexec/sudoers) |
 | **Block DoH** | Block DNS-over-HTTPS to prevent apps from bypassing DNSCrypt |
-| **5 themes** | OLED, Light, Binary, Circuit, Pixel — with animated glow border |
+| **OLED theme** | Pure black frosted glass with an animated glow border |
 | **System tray** | Minimize to tray with quick Connect/Disconnect/Quit |
 | **Zero footprint** | All config changes are backed up and reverted on disconnect |
 | **Signed pacman package** | Installed and updated from the Maze repository like any other package |
@@ -245,19 +214,12 @@ The **I2P BROWSER** button still launches Firefox with an isolated profile set t
 
 ---
 
-## Themes
+## Theme
 
-Five hand-crafted themes, each with its own color palette, background animation, font, and window style. All themes feature rounded corners and an animated glow border that shifts color with connection state.
-
-| Theme | Style | Font | Background Effect |
-|---|---|---|---|
-| **OLED** | Pure black, white accents | Inter / SF Pro | Ambient radial blobs |
-| **Light** | White panels, dark text | Inter / SF Pro | Ambient radial blobs |
-| **Binary** | Dark black, white highlights | JetBrains Mono / Fira Code | Animated binary rain (0s and 1s) |
-| **Circuit** | Near-black, blue-grey tones | Inter / SF Pro | PCB grid with animated node glows |
-| **Pixel** | Deep black, monochrome grey | Pixeled (pixel-art bitmap) | Animated Minecraft-style pixel blocks |
-
-Switch themes at any time via **Settings → General → Theme**. The entire interface updates instantly.
+Entropy Shield has one theme, **OLED**: pure black with white accents, frosted
+glass panels over a slowly drifting backdrop, Inter / SF Pro type, and a glow
+border that follows the connection state. Older configs that name a removed
+theme (Light, Binary, Circuit, Pixel) simply open in OLED.
 
 ---
 
@@ -439,6 +401,34 @@ Settings are stored at `~/.config/entropy-shield/config.json` and editable via t
 
 </details>
 
+### Mullvad mode
+
+The **Entropy layers | Mullvad VPN** switch above the layers chooses who holds
+the network. In Mullvad mode Entropy Shield drives the Mullvad VPN app through
+its own `mullvad` command-line client. The panel lists every country, city and
+server (searchable, with your custom lists, and an Entry/Exit switch for
+multihop). **Mullvad settings** holds the rest of Mullvad's app: auto-connect,
+lockdown mode, local network sharing, DAITA, multihop, quantum-resistant
+tunnel, IPv6, DNS content blockers and custom DNS, anti-censorship method, IP
+version, MTU, ownership and provider filters, split tunneling (launch an app
+outside the tunnel), and the account (devices, vouchers, beta program, reset).
+Settings are read from Mullvad's own settings file and changed through the
+CLI, so they stay in step with Mullvad's app. The WireGuard tunnel, its
+firewall and DNS are Mullvad's own; Entropy Shield ships no part of Mullvad.
+
+The two modes never run together, because both change the firewall and DNS.
+Switching back to the Entropy layers disconnects Mullvad and turns off its
+lockdown and auto-connect first; if Mullvad still holds the network, the switch
+stops. The privileged daemon also refuses to start the layers while Mullvad is
+connected or locked down.
+
+Mullvad mode needs the Mullvad VPN app (`mullvad-vpn` or `mullvad-vpn-bin`
+from the AUR) and its service: `sudo systemctl enable --now mullvad-daemon`.
+You need your own Mullvad account.
+
+Mullvad and Mullvad VPN are trademarks of Mullvad VPN AB. Entropy Shield is an
+independent project, not made or endorsed by Mullvad.
+
 ### Using a VPN at the same time
 
 The kill switch drops everything that is not routed through the active privacy
@@ -510,15 +500,18 @@ entropy-shield/
 │   ├── leak_test.py         # Tor exit, DNS, IPv6, WebRTC, timezone, hostname checks
 │   ├── autostart.py         # XDG autostart entry management
 │   ├── panic.py             # Emergency user-space disconnect
+│   ├── mullvad.py           # Mullvad mode: validated calls to the `mullvad` CLI
 │   ├── daemon.py            # Root systemd daemon — serves validated commands over a Unix socket
 │   ├── daemon_client.py     # GUI-side thin client for the daemon socket
 │   └── tray_helper.py       # System tray subprocess (runs as real user)
 ├── gui/
 │   ├── main_window.py       # Main window, animated glow border, worker threads, notifications
 │   ├── settings_panel.py    # Slide-in settings overlay
-│   ├── themes.py            # 5-theme palette + QSS generation
+│   ├── mullvad_panel.py     # Mullvad mode: account and location list
+│   ├── mullvad_settings.py  # Every Mullvad setting (slide-in card)
+│   ├── themes.py            # OLED palette + QSS generation
 │   └── widgets.py           # ServiceCard, StatusRing, Spinner, ToggleSwitch, NetSpeedBar
-└── logos/                   # Per-theme application icons
+└── logos/                   # Application icons
 ```
 
 ### How it Works

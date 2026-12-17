@@ -11,6 +11,14 @@ import sys
 import os
 import threading
 
+# This file runs as a script, so sys.path[0] is core/. Put the app's root
+# behind it to share the interface strings with the window, in the language
+# the window passes as the second argument.
+sys.path.insert(1, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from gui import i18n as _i18n  # noqa: E402
+from gui.i18n import _ as _tr  # noqa: E402
+_i18n.set_language(sys.argv[2] if len(sys.argv) > 2 else "en")
+
 # ── Platform plugin selection ─────────────────────────────────────────────────
 if not os.environ.get("QT_QPA_PLATFORM"):
     runtime_dir  = os.environ.get("XDG_RUNTIME_DIR", "")
@@ -85,30 +93,30 @@ class TrayHelper(QObject):
         icon = _load_icon(icon_path)
 
         self._tray = QSystemTrayIcon(icon)
-        self._tray.setToolTip("Entropy Shield — Disconnected")
+        self._tray.setToolTip(_tr("Entropy Shield — Disconnected"))
 
         # ── context menu ──────────────────────────────────────────
         self._menu = QMenu()
 
         # Keep all actions as instance vars — PyQt6 may GC local QAction refs
-        self._act_show = QAction("Show / Hide")
+        self._act_show = QAction(_tr("Show / Hide"))
         self._act_show.triggered.connect(self._send_show)
         self._menu.addAction(self._act_show)
 
         self._menu.addSeparator()
 
         # Dynamic connect/disconnect action — label updated on state change
-        self._conn_action = QAction("Connect")
+        self._conn_action = QAction(_tr("Connect"))
         self._conn_action.triggered.connect(self._send_connect_toggle)
         self._menu.addAction(self._conn_action)
 
-        self._act_panic = QAction("☢  Emergency Disconnect")
+        self._act_panic = QAction("☢  " + _tr("Emergency Disconnect"))
         self._act_panic.triggered.connect(self._send_panic)
         self._menu.addAction(self._act_panic)
 
         self._menu.addSeparator()
 
-        self._act_quit = QAction("Quit")
+        self._act_quit = QAction(_tr("Quit"))
         self._act_quit.triggered.connect(self._send_quit)
         self._menu.addAction(self._act_quit)
 
@@ -170,18 +178,18 @@ class TrayHelper(QObject):
     def _on_cmd(self, cmd: str):
         if cmd == "connected":
             self._connected = True
-            self._conn_action.setText("Disconnect")
-            self._tray.setToolTip("Entropy Shield — Connected")
+            self._conn_action.setText(_tr("Disconnect"))
+            self._tray.setToolTip(_tr("Entropy Shield — Connected"))
 
         elif cmd == "disconnected":
             self._connected = False
-            self._conn_action.setText("Connect")
-            self._tray.setToolTip("Entropy Shield — Disconnected")
+            self._conn_action.setText(_tr("Connect"))
+            self._tray.setToolTip(_tr("Entropy Shield — Disconnected"))
 
         elif cmd == "notify":
             self._tray.showMessage(
                 "Entropy Shield",
-                "Running in the background. Click the tray icon to restore.",
+                _tr("Running in the background. Click the tray icon to restore."),
                 QSystemTrayIcon.MessageIcon.Information, 2500,
             )
 

@@ -12,11 +12,12 @@ from PyQt6.QtCore import (
 )
 from PyQt6.QtGui import (
     QPainter, QColor, QPen, QFont, QLinearGradient, QPainterPath,
-    QConicalGradient,
+    QConicalGradient, QImage, QPixmap,
 )
 
 from gui.themes import current as theme
 from gui import icons
+from gui.i18n import _ as _tr
 
 
 def _qc(rgb, a: int = 255) -> QColor:
@@ -40,6 +41,51 @@ _backdrop = None   # widget with .frost() -> (QImage | None, scale)
 def set_backdrop(provider) -> None:
     global _backdrop
     _backdrop = provider
+
+
+_GRAIN: "QPixmap | None" = None
+
+
+def grain() -> "QPixmap":
+    """A tile of faint black/white noise drawn over the glass and backdrop.
+
+    The dark gradients behind the glass change by one brightness level every
+    few dozen pixels, and those flat steps read as blocks.  A little noise
+    dithers them away (the grain of real frosted glass).
+    """
+    global _GRAIN
+    if _GRAIN is None:
+        import os
+        n = 128
+        raw = os.urandom(n * n)
+        buf = bytearray(n * n * 4)
+        for i, v in enumerate(raw):
+            c = 255 if v & 1 else 0
+            buf[4 * i:4 * i + 4] = bytes((c, c, c, (v >> 1) % 9))   # BGRA, alpha 0..8
+        img = QImage(bytes(buf), n, n, n * 4, QImage.Format.Format_ARGB32)
+        _GRAIN = QPixmap.fromImage(img.copy())
+    return _GRAIN
+
+
+def window_radius() -> float:
+    """Corner radius of the frameless main window (and of anything covering it)."""
+    c = theme()
+    return float(c["radius"] + 6)
+
+
+def paint_modal_backdrop(p: QPainter, widget: QWidget) -> None:
+    """Frosted, dimmed backdrop for an overlay that covers the whole window.
+
+    Clipped to the window's rounded shape: a plain fillRect painted the
+    corners outside it, so they showed as dark squares.
+    """
+    p.setRenderHint(QPainter.RenderHint.Antialiasing)
+    r = window_radius()
+    path = QPainterPath()
+    path.addRoundedRect(QRectF(widget.rect()), r, r)
+    p.setClipPath(path)
+    paint_frost(p, widget, QRectF(widget.rect()))
+    p.fillPath(path, QColor(0, 0, 0, 120) if theme()["dark"] else QColor(0, 0, 0, 70))
 
 
 def paint_frost(p: QPainter, widget: QWidget, target: QRectF) -> None:
@@ -86,6 +132,7 @@ class GlassPanel(QFrame):
         sheen.setColorAt(0.0, QColor(255, 255, 255, hi))
         sheen.setColorAt(1.0, QColor(255, 255, 255, 0))
         p.fillRect(rect, sheen)
+        p.drawTiledPixmap(rect, grain())
         p.restore()
 
         # hairline border + brighter top edge
@@ -157,8 +204,7 @@ class ToggleSwitch(QWidget):
             p.setOpacity(0.45)
         t = self._pos
         w, h = float(self.width()), float(self.height())
-        pixel = c["name"] == "pixel"
-        tr = 3.0 if pixel else h / 2
+        tr = h / 2
 
         # track: off colour fades into the accent gradient
         off = QColor(255, 255, 255, 34) if c["dark"] else QColor(0, 0, 0, 38)
@@ -175,7 +221,7 @@ class ToggleSwitch(QWidget):
         # knob with a soft shadow
         d = h - 6
         x = 3 + t * (w - d - 6)
-        kr = 2.0 if pixel else d / 2
+        kr = d / 2
         p.setBrush(QColor(0, 0, 0, 50))
         p.drawRoundedRect(QRectF(x, 4, d, d), kr, kr)
         # knob: white when off, the accent's contrast colour when on (so a
@@ -267,17 +313,13 @@ class StatusRing(QWidget):
     def paintEvent(self, _e) -> None:
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        if theme()["name"] == "circuit":
-            self._paint_cpu_chip(p)
-        else:
-            self._paint_ring(p)
+        self._paint_ring(p)
 
     # ── ring ──────────────────────────────────────────────────
 
     def _paint_ring(self, p: QPainter) -> None:
         c = theme()
         col = self._color()
-        pixel = c["name"] == "pixel"
         W = float(self.width())
         cx = cy = W / 2
         R = W / 2 - 8
@@ -286,7 +328,7 @@ class StatusRing(QWidget):
 
         p.setPen(Qt.PenStyle.NoPen)
         ring = QRectF(cx - R, cy - R, 2 * R, 2 * R)
-        rr = 6.0 if pixel else R
+        rr = R
 
         # glassy inner disc
         p.setBrush(QColor(255, 255, 255, 8) if c["dark"] else QColor(255, 255, 255, 150))
@@ -327,58 +369,6 @@ class StatusRing(QWidget):
         size = s * 2.2
         icons.draw(p, name, QRectF(cx - size / 2, cy - size / 2, size, size),
                    _qc(col, 240 * inten), stroke=1.6)
-
-    # ── CPU chip (circuit theme) ──────────────────────────────
-
-    def _paint_cpu_chip(self, p: QPainter) -> None:
-        """IC/CPU chip shape — square body with pin pads, inner die, state symbol."""
-        r, g, b   = self._color()
-        intensity = (0.5 + 0.5 * self._pulse) if self._state == "connecting" else 0.90
-
-        W  = float(self.width())
-        cx = W / 2.0
-        cy = float(self.height()) / 2.0
-
-        chip_s = W * 0.60
-        pin_w  = chip_s * 0.115
-        pin_h  = chip_s * 0.072
-        pin_n  = 4
-        die_s  = chip_s * 0.52
-        chip_x = cx - chip_s / 2
-        chip_y = cy - chip_s / 2
-
-        p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(QColor(r, g, b, int(150 * intensity)))
-        sp = chip_s / (pin_n + 1)
-        for i in range(1, pin_n + 1):
-            px_ = chip_x + i * sp - pin_w / 2
-            p.drawRect(QRectF(px_, chip_y - pin_h,  pin_w, pin_h))
-            p.drawRect(QRectF(px_, chip_y + chip_s, pin_w, pin_h))
-            py_ = chip_y + i * sp - pin_w / 2
-            p.drawRect(QRectF(chip_x - pin_h,  py_, pin_h, pin_w))
-            p.drawRect(QRectF(chip_x + chip_s, py_, pin_h, pin_w))
-
-        body = QLinearGradient(chip_x, chip_y, chip_x, chip_y + chip_s)
-        body.setColorAt(0.0, QColor(r, g, b, int(40 * intensity)))
-        body.setColorAt(1.0, QColor(r, g, b, int(12 * intensity)))
-        p.setPen(QPen(QColor(r, g, b, int(190 * intensity)), 1.6))
-        p.setBrush(body)
-        p.drawRoundedRect(QRectF(chip_x, chip_y, chip_s, chip_s), 5, 5)
-
-        dot_r = chip_s * 0.06
-        p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(QColor(r, g, b, int(90 * intensity)))
-        p.drawEllipse(QRectF(chip_x + chip_s * 0.115 - dot_r, chip_y + chip_s * 0.115 - dot_r,
-                             dot_r * 2, dot_r * 2))
-
-        die_x = cx - die_s / 2
-        die_y = cy - die_s / 2
-        p.setPen(QPen(QColor(r, g, b, int(90 * intensity)), 0.9))
-        p.setBrush(QColor(r, g, b, int(10 * intensity)))
-        p.drawRect(QRectF(die_x, die_y, die_s, die_s))
-
-        self._paint_glyph(p, cx, cy, die_s * 0.36, (r, g, b), intensity)
-
 
 # ──────────────────────────────────────────────────────────────
 #  Layer icons
@@ -421,13 +411,13 @@ class _LayerBadge(QWidget):
 # ──────────────────────────────────────────────────────────────
 
 _LAYER_META: dict[str, tuple[str, str]] = {
-    "tor":          ("Tor",          "Onion routing for all TCP traffic"),
-    "dnscrypt":     ("DNSCrypt",     "Encrypted, authenticated DNS"),
-    "i2p":          ("I2P",          "Invisible Internet overlay"),
-    "onion_server": ("Onion Server", "Publish a folder as a .onion site"),
+    "tor":          ("Tor",          _tr("Onion routing for all TCP traffic")),
+    "dnscrypt":     ("DNSCrypt",     _tr("Encrypted, authenticated DNS")),
+    "i2p":          ("I2P",          _tr("Invisible Internet overlay")),
+    "onion_server": (_tr("Onion Server"), _tr("Publish a folder as a .onion site")),
 }
 
-_STATE_TEXT = {"active": "ACTIVE", "connecting": "STARTING", "error": "ERROR", "": "READY"}
+_STATE_TEXT = {"active": _tr("ACTIVE"), "connecting": _tr("STARTING"), "error": _tr("ERROR"), "": _tr("READY")}
 
 
 class LayerRow(QFrame):
@@ -469,18 +459,19 @@ class LayerRow(QFrame):
         self._status.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._status.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         lay.addWidget(self._status, alignment=Qt.AlignmentFlag.AlignVCenter)
+        self._status.setVisible(False)
 
         gear = QPushButton()
         gear.setObjectName("gearBtn")
         gear.setIconSize(icons.qsize(15))
         self._gear = gear
         gear.setCursor(Qt.CursorShape.PointingHandCursor)
-        gear.setToolTip(f"{title} settings")
+        gear.setToolTip(_tr("{layer} settings", layer=title))
         gear.clicked.connect(lambda: self.settings_clicked.emit(self._tag))
         lay.addWidget(gear)
 
         self._toggle = ToggleSwitch(checked=checked)
-        self._toggle.setToolTip(f"Use {title}")
+        self._toggle.setToolTip(_tr("Use {layer}", layer=title))
         self._toggle.toggled.connect(lambda v: self.toggled.emit(self._tag, v))
         lay.addWidget(self._toggle)
         self.refresh_theme()
@@ -496,7 +487,9 @@ class LayerRow(QFrame):
         return self._toggle.isChecked()
 
     def set_status(self, state: str) -> None:
-        self._status.setText(_STATE_TEXT.get(state, "READY"))
+        # Idle rows carry no pill: "READY" on every row was noise.
+        self._status.setVisible(bool(state))
+        self._status.setText(_STATE_TEXT.get(state, _tr("READY")))
         self._status.setProperty("state", state)
         self._status.style().unpolish(self._status)
         self._status.style().polish(self._status)
@@ -618,18 +611,17 @@ class NetSpeedGraph(QWidget):
             return
         tm = QColor(c["text_muted"])
         down_c, up_c = c["accent"], (tm.red(), tm.green(), tm.blue())
-        pixel = c["name"] == "pixel"
 
         # ── figures (left) ─────────────────────────────────────
         LBL_W = 118.0
         small = QFont()
-        small.setPixelSize(7 if pixel else 10)
+        small.setPixelSize(10)
         big = QFont()
-        big.setPixelSize(8 if pixel else 14)
+        big.setPixelSize(14)
         big.setWeight(QFont.Weight.DemiBold)
         muted = QColor(c["text_muted"])
-        for i, (label, val, col) in enumerate((("Download", self._cur_down, down_c),
-                                               ("Upload", self._cur_up, up_c))):
+        for i, (label, val, col) in enumerate(((_tr("Download"), self._cur_down, down_c),
+                                               (_tr("Upload"), self._cur_up, up_c))):
             y = 6 + i * (H - 6) / 2
             p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(_qc(col))

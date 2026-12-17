@@ -372,6 +372,18 @@ def _handle_client(conn: socket.socket) -> None:
                     if mgr is not None:
                         _log("[ERR] A session is already active on this connection.")
                         continue
+                    # Mullvad's daemon installs its own firewall and DNS; the
+                    # Entropy layers on top of it would fight it (and its
+                    # lockdown blocks Tor outright).  The GUI switches modes
+                    # first; this is the check for any client that does not.
+                    try:
+                        from core import mullvad as _mullvad
+                        if _mullvad.is_active():
+                            _log("[ERR] Mullvad VPN is active. Disconnect it "
+                                 "(and turn off its lockdown mode) first.")
+                            continue
+                    except Exception as exc:
+                        _log(f"[!] Could not check Mullvad state: {exc}")
                     try:
                         params = json.loads(cmd[8:])
                         if not isinstance(params, dict):

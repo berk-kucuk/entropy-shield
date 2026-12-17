@@ -18,25 +18,26 @@ from PyQt6.QtWidgets import (
 from core.torify import apps
 from core.torify.launcher import request
 from gui.widgets import GlassPanel
+from gui.i18n import _ as _tr
 
 # Exit countries are shown as codes with a name for the common ones; Tor
 # reports ISO 3166 codes, and a code is better than a guess.
 _COUNTRIES = {
-    "DE": "Germany", "NL": "Netherlands", "FR": "France", "US": "United States",
-    "SE": "Sweden", "CH": "Switzerland", "FI": "Finland", "GB": "United Kingdom",
-    "RO": "Romania", "AT": "Austria", "CA": "Canada", "NO": "Norway",
-    "LU": "Luxembourg", "PL": "Poland", "IS": "Iceland", "CZ": "Czechia",
-    "BG": "Bulgaria", "DK": "Denmark", "ES": "Spain", "IT": "Italy",
+    "DE": _tr("Germany"), "NL": _tr("Netherlands"), "FR": _tr("France"), "US": _tr("United States"),
+    "SE": _tr("Sweden"), "CH": _tr("Switzerland"), "FI": _tr("Finland"), "GB": _tr("United Kingdom"),
+    "RO": _tr("Romania"), "AT": _tr("Austria"), "CA": _tr("Canada"), "NO": _tr("Norway"),
+    "LU": _tr("Luxembourg"), "PL": _tr("Poland"), "IS": _tr("Iceland"), "CZ": _tr("Czechia"),
+    "BG": _tr("Bulgaria"), "DK": _tr("Denmark"), "ES": _tr("Spain"), "IT": _tr("Italy"),
 }
 
 
 def _ago(t: float) -> str:
     m = int((time.time() - t) // 60)
     if m < 1:
-        return "just now"
+        return _tr("just now")
     if m < 60:
-        return f"{m} min"
-    return f"{m // 60} h {m % 60} min"
+        return _tr("{minutes} min", minutes=m)
+    return _tr("{hours} h {minutes} min", hours=m // 60, minutes=m % 60)
 
 
 class RunAppDialog(QDialog):
@@ -45,23 +46,23 @@ class RunAppDialog(QDialog):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setObjectName("torifyDialog")
-        self.setWindowTitle("Run an app through Tor")
+        self.setWindowTitle(_tr("Run an app through Tor"))
         self.resize(460, 560)
         v = QVBoxLayout(self)
         v.setContentsMargins(18, 16, 18, 16)
         v.setSpacing(10)
 
-        title = QLabel("RUN AN APP THROUGH TOR")
+        title = QLabel(_tr("RUN AN APP THROUGH TOR"))
         title.setObjectName("sectionTitle")
         v.addWidget(title)
-        note = QLabel("The app gets no network of its own: everything it sends goes "
-                      "through Tor, or nowhere. Links it opens in another app do not.")
+        note = QLabel(_tr("The app gets no network of its own: everything it sends goes "
+                      "through Tor, or nowhere. Links it opens in another app do not."))
         note.setObjectName("sectionHint")
         note.setWordWrap(True)
         v.addWidget(note)
 
         self._search = QLineEdit()
-        self._search.setPlaceholderText("Search apps…")
+        self._search.setPlaceholderText(_tr("Search apps…"))
         self._search.textChanged.connect(self._filter)
         v.addWidget(self._search)
 
@@ -82,10 +83,10 @@ class RunAppDialog(QDialog):
 
         row = QHBoxLayout()
         row.addStretch()
-        cancel = QPushButton("Cancel")
+        cancel = QPushButton(_tr("Cancel"))
         cancel.setObjectName("toolBtn")
         cancel.clicked.connect(self.reject)
-        go = QPushButton("Run through Tor")
+        go = QPushButton(_tr("Run through Tor"))
         go.setObjectName("connectBtn")
         go.setStyleSheet("min-height: 40px; padding: 0 22px; font-size: 13px;")
         go.clicked.connect(self._run)
@@ -137,9 +138,9 @@ class TorifyPanel(GlassPanel):
         v.setContentsMargins(18, 12, 12, 10)
         v.setSpacing(4)
         hdr = QHBoxLayout()
-        title = QLabel("RUNNING THROUGH TOR")
+        title = QLabel(_tr("RUNNING THROUGH TOR"))
         title.setObjectName("sectionTitle")
-        hint = QLabel("each app on its own circuit")
+        hint = QLabel(_tr("each app on its own circuit"))
         hint.setObjectName("sectionHint")
         hdr.addWidget(title)
         hdr.addStretch()
@@ -176,11 +177,11 @@ class TorifyPanel(GlassPanel):
         text.addWidget(name)
         text.addWidget(desc)
         h.addLayout(text, 1)
-        btn = QPushButton("New identity")
+        btn = QPushButton(_tr("New identity"))
         btn.setObjectName("toolBtn")
         btn.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
-        btn.setToolTip("New Tor circuits for this app only. Connections it already\n"
-                       "has stay on the old circuit until it reconnects.")
+        btn.setToolTip(_tr("New Tor circuits for this app only. Connections it already\n"
+                       "has stay on the old circuit until it reconnects."))
         sid = s.get("session", "")
         btn.clicked.connect(lambda: self._new_identity(sid, s.get("app", "app")))
         h.addWidget(btn)
@@ -200,11 +201,11 @@ class TorifyPanel(GlassPanel):
             exit_ = s.get("exit") or {}
             cc = exit_.get("country", "")
             if s.get("via") == "system":
-                where = "through Entropy Shield's Tor"
+                where = _tr("through Entropy Shield's Tor")
             elif cc:
-                where = f"exits in {_COUNTRIES.get(cc, cc)} ({cc})"
+                where = _tr("exits in {country} ({code})", country=_COUNTRIES.get(cc, cc), code=cc)
             else:
-                where = "circuit opens with the first connection"
+                where = _tr("circuit opens with the first connection")
             self._rows[sid][1].setText(f"{where}  ·  {_ago(s.get('started', time.time()))}")
         self.setVisible(bool(live))
 

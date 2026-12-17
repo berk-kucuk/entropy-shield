@@ -52,9 +52,7 @@ ICON_SIZES=(16 22 24 32 48 64 128 256 512)
 # Pick best available logo (oled.png preferred; fallback to others)
 pick_icon() {
     local logos_dir="$SCRIPT_DIR/logos"
-    for name in oled.png dark.png binary.png circuit.png pixel.png; do
-        [[ -f "$logos_dir/$name" ]] && { echo "$logos_dir/$name"; return; }
-    done
+    [[ -f "$logos_dir/oled.png" ]] && echo "$logos_dir/oled.png" && return
     echo ""
 }
 ICON_SRC="$(pick_icon)"
@@ -398,7 +396,7 @@ pkg_opensuse() {
 _copy_app() {
     mkdir -p "$DEST"
     local item
-    for item in main.py core gui Fonts logos LICENSE entropy-shield.service; do
+    for item in main.py core gui logos LICENSE entropy-shield.service; do
         [[ -e "$SCRIPT_DIR/$item" ]] || continue
         cp -RL --no-preserve=ownership "$SCRIPT_DIR/$item" "$DEST/"
     done
@@ -427,9 +425,6 @@ do_install_nixos() {
 
     # Resolve icon path for Nix module
     local nix_icon="/opt/entropy-shield/logos/oled.png"
-    for name in oled.png dark.png binary.png circuit.png pixel.png; do
-        [[ -f "$DEST/logos/$name" ]] && { nix_icon="/opt/entropy-shield/logos/$name"; break; }
-    done
 
     # Add the invoking user to the entropy-shield group (so the GUI can reach the
     # daemon socket).  Empty if we cannot determine the user.

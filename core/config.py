@@ -44,6 +44,8 @@ _MAX_CONFIG_BYTES = 256 * 1024
 
 _DEFAULTS: dict = {
     "theme": "oled",
+    # "system" or one of gui.i18n.LANGUAGES (kept in step by tests/test_i18n.py)
+    "language": "system",
     "tor": {
         "trans_port":    9040,
         "dns_port":      5300,
@@ -94,6 +96,9 @@ _DEFAULTS: dict = {
     "mac_randomize":            False,
     "doh_block":                True,
     "circuit_renewal_minutes":  0,
+    # "entropy": Tor/DNSCrypt/I2P/Onion layers.  "mullvad": the Mullvad VPN app's
+    # daemon holds the network instead (core/mullvad.py).  Never both at once.
+    "mode": "entropy",
 }
 
 
@@ -266,6 +271,10 @@ def _serve_dir(v):
 _VALIDATORS = {
     ("theme",):                          _enum("oled", "dark", "light",
                                                "binary", "circuit", "pixel"),
+    ("language",):                       _enum("system", "en", "tr", "az", "de", "es",
+                                               "fr", "it", "pt_BR", "nl", "pl", "id",
+                                               "vi", "ru", "uk", "ar", "fa", "hi",
+                                               "zh_CN", "zh_TW", "ja", "ko"),
     ("tor", "trans_port"):               _port,
     ("tor", "dns_port"):                 _port,
     ("tor", "socks_port"):               _port,
@@ -289,6 +298,7 @@ _VALIDATORS = {
     ("auto_reconnect", "delay_seconds"): _int_range(1, 3600),
     ("auto_reconnect", "max_attempts"):  _int_range(0, 100),
     ("circuit_renewal_minutes",):        _int_range(0, 10080),
+    ("mode",):                           _enum("entropy", "mullvad"),
 }
 
 

@@ -111,8 +111,13 @@ for f in "$PKG_SRC"/*; do
   cp "$f" "$BUILD/"
 done
 cp "$PKG_SRC/PKGBUILD" "$BUILD/"
-# Pin pkgver to the version we just built (leaves packaging/PKGBUILD untouched).
+# Pin pkgver to the version we just built, in the build copy and in
+# packaging/PKGBUILD too, so the source PKGBUILD never lags behind the package.
 sed -i "s/^pkgver=.*/pkgver=${VER}/" "$BUILD/PKGBUILD"
+if ! grep -qx "pkgver=${VER}" "$PKG_SRC/PKGBUILD"; then
+    sed -i "s/^pkgver=.*/pkgver=${VER}/" "$PKG_SRC/PKGBUILD"
+    info "packaging/PKGBUILD pkgver -> ${VER}"
+fi
 
 # ── Build ─────────────────────────────────────────────────────────────────────
 info "Running makepkg ..."
