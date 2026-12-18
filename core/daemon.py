@@ -376,14 +376,22 @@ def _handle_client(conn: socket.socket) -> None:
                     # Entropy layers on top of it would fight it (and its
                     # lockdown blocks Tor outright).  The GUI switches modes
                     # first; this is the check for any client that does not.
+                    # Fail closed: when Mullvad is installed and its state
+                    # cannot be read, do not start on top of it.
                     try:
                         from core import mullvad as _mullvad
-                        if _mullvad.is_active():
-                            _log("[ERR] Mullvad VPN is active. Disconnect it "
-                                 "(and turn off its lockdown mode) first.")
-                            continue
+                        mullvad_active = _mullvad.is_active()
                     except Exception as exc:
-                        _log(f"[!] Could not check Mullvad state: {exc}")
+                        import shutil as _shutil
+                        if _shutil.which("mullvad") is not None:
+                            _log(f"[ERR] Could not check Mullvad VPN's state ({exc}); "
+                                 "not starting the Entropy layers on top of it.")
+                            continue
+                        mullvad_active = False
+                    if mullvad_active:
+                        _log("[ERR] Mullvad VPN is active. Disconnect it "
+                             "(and turn off its lockdown mode) first.")
+                        continue
                     try:
                         params = json.loads(cmd[8:])
                         if not isinstance(params, dict):

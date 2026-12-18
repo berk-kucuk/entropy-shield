@@ -1,7 +1,7 @@
 # Maintainer: Berk Kucuk <berkkucukk@proton.me>
 pkgname=entropy-shield
-pkgver=4.4.0
-pkgrel=7
+pkgver=4.7.0
+pkgrel=3
 pkgdesc="Modern Linux desktop privacy stack — Tor, DNSCrypt, I2P, Onion Server — for Maze Linux"
 arch=('any')
 url="https://github.com/berk-kucuk/entropy-shield"
@@ -89,6 +89,14 @@ EOF
         install -Dm644 "logos/icons/entropy-shield-$size.png" \
             "$pkgdir/usr/share/icons/hicolor/${size}x${size}/apps/entropy-shield.png"
     done
+
+    # KDE panel widget: status, connect and profiles without the window.
+    # It talks to the running app through `entropy-shield --toggle` etc.
+    install -dm755 "$pkgdir/usr/share/plasma/plasmoids"
+    cp -R --no-preserve=ownership plasmoid/org.mazelinux.entropyshield \
+        "$pkgdir/usr/share/plasma/plasmoids/"
+    find "$pkgdir/usr/share/plasma/plasmoids/org.mazelinux.entropyshield" \
+        -type d -exec chmod 755 {} + -o -type f -exec chmod 644 {} +
 
     # Desktop entry
     install -Dm644 /dev/stdin \

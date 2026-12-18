@@ -3,8 +3,8 @@
 tray_helper.py — Entropy Shield system tray helper.
 Launched as a subprocess by the main process (root) running as the real user.
 
-Protocol  main → helper : "notify" | "ack_quit" | "connected" | "disconnected"
-Protocol  helper → main : "show"   | "connect"  | "disconnect" | "quit"
+Protocol  main → helper : "notify" | "ack_quit" | "connected" | "disconnected" | "blocked"
+Protocol  helper → main : "show"   | "toggle" | "connect"  | "disconnect" | "quit"
 """
 from __future__ import annotations
 import sys
@@ -44,6 +44,7 @@ sys.stderr.flush()
 from PyQt6.QtWidgets import QApplication, QSystemTrayIcon, QMenu
 from PyQt6.QtGui     import QIcon, QAction, QCursor
 from PyQt6.QtCore    import QTimer, pyqtSignal, QObject
+import json
 
 
 class _StdinReader(QObject):
@@ -89,6 +90,8 @@ class TrayHelper(QObject):
     def __init__(self, icon_path: str):
         super().__init__()
         self._connected = False
+        self._blocked = False                 # a kill switch is cutting all traffic
+        self._icon_path = icon_path
 
         icon = _load_icon(icon_path)
 
@@ -97,6 +100,12 @@ class TrayHelper(QObject):
 
         # ── context menu ──────────────────────────────────────────
         self._menu = QMenu()
+
+        # What is connected right now (a disabled line), hidden when nothing.
+        self._act_where = QAction("")
+        self._act_where.setEnabled(False)
+        self._act_where.setVisible(False)
+        self._menu.addAction(self._act_where)
 
         # Keep all actions as instance vars — PyQt6 may GC local QAction refs
         self._act_show = QAction(_tr("Show / Hide"))
@@ -109,6 +118,23 @@ class TrayHelper(QObject):
         self._conn_action = QAction(_tr("Connect"))
         self._conn_action.triggered.connect(self._send_connect_toggle)
         self._menu.addAction(self._conn_action)
+
+        # Starred Mullvad locations: one click connects there.
+        self._loc_menu = QMenu(_tr("Mullvad locations"))
+        self._loc_actions: list[QAction] = []
+        self._loc_menu_action = self._menu.addMenu(self._loc_menu)
+        self._loc_menu_action.setVisible(False)
+
+        # One-click profiles: a mode and its settings.
+        self._prof_menu = QMenu(_tr("Profiles"))
+        self._prof_actions: list[QAction] = []
+        for key, title in (("everyday", _tr("Everyday")), ("private", _tr("Private")),
+                           ("maximum", _tr("Maximum"))):
+            act = QAction(title)
+            act.triggered.connect(lambda _c=False, k=key: self._send_profile(k))
+            self._prof_menu.addAction(act)
+            self._prof_actions.append(act)
+        self._menu.addMenu(self._prof_menu)
 
         self._act_panic = QAction("☢  " + _tr("Emergency Disconnect"))
         self._act_panic.triggered.connect(self._send_panic)
@@ -139,9 +165,16 @@ class TrayHelper(QObject):
     def _activated(self, r):
         sys.stderr.write(f"[tray_helper] activated reason={r}\n")
         sys.stderr.flush()
-        # Show menu on every activation (left-click, right-click, middle, unknown).
-        # This guarantees Quit is always reachable regardless of DE/platform.
-        self._show_menu()
+        R = QSystemTrayIcon.ActivationReason
+        if r in (R.Trigger, R.MiddleClick):
+            # Left click: open the window, or hide it again when it is open.
+            sys.stdout.write("toggle\n")
+            sys.stdout.flush()
+        elif r == R.Context:
+            pass            # the system shows the context menu (setContextMenu)
+        elif r != R.DoubleClick:
+            # A platform that reports no reason: the menu keeps Quit reachable.
+            self._show_menu()
 
     def _show_menu(self) -> None:
         # QCursor.pos() is the most reliable cross-platform position.
@@ -149,8 +182,37 @@ class TrayHelper(QObject):
 
     # ── outgoing messages (helper → main) ─────────────────────────
 
+    def _set_locations(self, payload: str) -> None:
+        try:
+            items = json.loads(payload)
+        except ValueError:
+            return
+        self._loc_menu.clear()
+        self._loc_actions = []
+        for item in items[:12] if isinstance(items, list) else []:
+            if not (isinstance(item, list) and len(item) == 2
+                    and all(isinstance(x, str) for x in item)):
+                continue
+            key, label = item
+            act = QAction(label[:80])
+            act.triggered.connect(lambda _c=False, k=key: self._send_location(k))
+            self._loc_menu.addAction(act)
+            self._loc_actions.append(act)
+        self._loc_menu_action.setVisible(bool(self._loc_actions))
+
+    def _send_profile(self, key: str) -> None:
+        sys.stdout.write(f"profile:{key}\n")
+        sys.stdout.flush()
+
+    def _send_location(self, key: str) -> None:
+        # Keys are "se", "se got" or a hostname: no newlines can get in.
+        key = key.replace("\n", " ").strip()
+        sys.stdout.write(f"location:{key}\n")
+        sys.stdout.flush()
+
     def _send_show(self):
-        sys.stdout.write("show\n")
+        # "Show / Hide" in the menu: the same toggle as a left click.
+        sys.stdout.write("toggle\n")
         sys.stdout.flush()
 
     def _send_connect_toggle(self):
@@ -175,16 +237,39 @@ class TrayHelper(QObject):
 
     # ── incoming messages (main → helper) ─────────────────────────
 
+    def _show_state_icon(self) -> None:
+        """The logo; its glasses' lenses green while connected and red while a
+        kill switch blocks all traffic (logos/<name>-connected.png and
+        -blocked.png beside the logo).  Not connected: the plain logo."""
+        path = self._icon_path
+        state = "connected" if self._connected else "blocked" if self._blocked else ""
+        if state:
+            root, ext = os.path.splitext(path)
+            if os.path.isfile(f"{root}-{state}{ext}"):
+                path = f"{root}-{state}{ext}"
+        self._tray.setIcon(_load_icon(path))
+
     def _on_cmd(self, cmd: str):
         if cmd == "connected":
             self._connected = True
+            self._blocked = False
+            self._show_state_icon()
             self._conn_action.setText(_tr("Disconnect"))
             self._tray.setToolTip(_tr("Entropy Shield — Connected"))
 
         elif cmd == "disconnected":
             self._connected = False
+            self._blocked = False
+            self._show_state_icon()
             self._conn_action.setText(_tr("Connect"))
             self._tray.setToolTip(_tr("Entropy Shield — Disconnected"))
+
+        elif cmd == "blocked":
+            self._connected = False
+            self._blocked = True
+            self._conn_action.setText(_tr("Connect"))
+            self._tray.setToolTip(_tr("Entropy Shield — Blocked"))
+            self._show_state_icon()
 
         elif cmd == "notify":
             self._tray.showMessage(
@@ -205,8 +290,17 @@ class TrayHelper(QObject):
                 title, body, QSystemTrayIcon.MessageIcon.Information, ms,
             )
 
+        elif cmd.startswith("where:"):
+            text = cmd[6:].strip()[:120]
+            self._act_where.setText(text)
+            self._act_where.setVisible(bool(text))
+
+        elif cmd.startswith("locations:"):
+            self._set_locations(cmd[10:])
+
         elif cmd.startswith("icon:"):
-            self._tray.setIcon(_load_icon(cmd[5:]))
+            self._icon_path = cmd[5:]
+            self._show_state_icon()
 
         elif cmd == "ack_quit":
             self._tray.hide()

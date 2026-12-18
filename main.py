@@ -44,10 +44,40 @@ def _acquire_lock() -> bool:
         return False
 
 
+_REMOTE_FLAGS = {"--toggle": "toggle", "--connect": "connect",
+                 "--disconnect": "disconnect", "--show": "show"}
+
+
+def _remote_command() -> str:
+    """A command for the running window from the arguments, or ""."""
+    for flag, cmd in _REMOTE_FLAGS.items():
+        if flag in sys.argv:
+            return cmd
+    if "--profile" in sys.argv:
+        i = sys.argv.index("--profile")
+        if i + 1 < len(sys.argv):
+            return "profile:" + sys.argv[i + 1].strip().lower()
+    return ""
+
+
 def main() -> None:
+    if "--status" in sys.argv:
+        # For scripts and the panel widget: the window's state as JSON.
+        import json
+        from core import remote
+        print(json.dumps(remote.read_state() or {"state": "not-running"}))
+        sys.exit(0)
+
+    command = _remote_command()
     if not _acquire_lock():
+        if command or "--service" not in sys.argv:
+            from core import remote
+            if remote.send(command or "show"):
+                sys.exit(0)
         print("Entropy Shield is already running.")
         sys.exit(0)
+    if command == "disconnect":
+        sys.exit(0)             # nothing is running, nothing to disconnect
 
     # Headless / systemd service mode: run the privileged daemon directly.
     # This must be invoked as root (systemd does this); it no longer shells out
@@ -70,7 +100,7 @@ def main() -> None:
             os.environ["QT_QPA_PLATFORM"] = "xcb"
 
     from PyQt6.QtWidgets import QApplication
-    from PyQt6.QtCore import Qt
+    from PyQt6.QtCore import Qt, QTimer
     # The language is fixed before any window module is imported: some of them
     # build their label tables at import time.
     from core.config import cfg
@@ -99,8 +129,14 @@ def main() -> None:
     app.setQuitOnLastWindowClosed(False)
 
     w = MainWindow()
-    if not start_hidden:
+    # --connect / --toggle with nothing running: start in the tray and connect;
+    # --profile: open and apply it.  Give the window a moment to read the state.
+    if not start_hidden and command not in ("connect", "toggle"):
         w.show()
+    if command in ("connect", "toggle"):
+        QTimer.singleShot(1500, lambda: w.run_remote_command("connect"))
+    elif command.startswith("profile:"):
+        QTimer.singleShot(1500, lambda: w.run_remote_command(command))
     sys.exit(app.exec())
 
 

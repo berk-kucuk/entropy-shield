@@ -139,10 +139,15 @@ class CommandTest(unittest.TestCase):
         with self.assertRaisesRegex(mullvad.MullvadError, "daemon unreachable"):
             mullvad.disconnect()
 
-    def test_connect_sets_lockdown_first(self):
-        mullvad.connect(lockdown=True)
+    def test_connect_leaves_lockdown_alone(self):
+        mullvad.connect()
         calls = [c.args[0][1:] for c in self.run.call_args_list]
-        self.assertEqual(calls, [["lockdown-mode", "set", "on"], ["connect"]])
+        self.assertEqual(calls, [["connect"]])
+
+    def test_restore_turns_saved_protections_back_on(self):
+        mullvad.restore({"lockdown": True, "auto_connect": False})
+        calls = [c.args[0][1:] for c in self.run.call_args_list]
+        self.assertEqual(calls, [["lockdown-mode", "set", "on"]])
 
     def test_release_turns_everything_off(self):
         states = iter(['{"state":"connected","details":{}}',
@@ -153,10 +158,14 @@ class CommandTest(unittest.TestCase):
                 return _done(next(states))
             return _done()
         self.run.side_effect = fake
-        mullvad.release()
+        with mock.patch.object(mullvad, "settings",
+                               return_value=mullvad.Settings(lockdown=True, auto_connect=False)):
+            saved = mullvad.release()
         sent = [c.args[0][1:] for c in self.run.call_args_list if c.args[0][1] != "status"]
         self.assertEqual(sent, [["disconnect"], ["lockdown-mode", "set", "off"],
                                 ["auto-connect", "set", "off"]])
+        # What was on is handed back, so Mullvad mode can switch it on again.
+        self.assertEqual(saved, {"lockdown": True, "auto_connect": False})
 
     def test_release_fails_if_mullvad_keeps_the_network(self):
         def fake(argv, **_kw):

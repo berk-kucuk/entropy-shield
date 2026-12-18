@@ -17,6 +17,7 @@ from PyQt6.QtWidgets import (
 )
 
 from core import mullvad
+from core.config import cfg
 from core.torify import apps
 from gui import icons
 from gui.i18n import _ as _tr
@@ -59,6 +60,7 @@ class _AppPicker(QDialog):
         self.setWindowTitle(_tr("Launch an app outside the tunnel"))
         self.resize(440, 520)
         self.argv: list[str] = []
+        self.path = ""                     # the picked app's .desktop file
         v = QVBoxLayout(self)
         v.setContentsMargins(18, 16, 18, 16)
         v.setSpacing(10)
@@ -111,7 +113,8 @@ class _AppPicker(QDialog):
         if item is None or item.isHidden():
             return
         try:
-            _name, self.argv = parse_desktop(item.data(Qt.ItemDataRole.UserRole))
+            self.path = item.data(Qt.ItemDataRole.UserRole)
+            _name, self.argv = parse_desktop(self.path)
         except LaunchError:
             return
         self.accept()
@@ -146,6 +149,7 @@ class MullvadSettings(QWidget):
         self._tabs.addTab(self._scroll(self._tab_network()), _tr("Connection"))
         self._tabs.addTab(self._scroll(self._tab_split()), _tr("Split tunneling"))
         self._tabs.addTab(self._scroll(self._tab_account()), _tr("Account"))
+        self._search.attach(self._tabs)
         lay.addWidget(self._tabs, 1)
 
         self._anim = QPropertyAnimation(self._card, b"geometry")
@@ -166,6 +170,7 @@ class MullvadSettings(QWidget):
         dest = self._card_rect()
         self._card.setGeometry(self.width(), dest.y(), dest.width(), dest.height())
         self._close_x.setIcon(icons.icon("x", theme()["text_muted"]))
+        self._search.reset()
         self.reload()
         self._split_timer.start()
         self.show()
@@ -212,8 +217,13 @@ class MullvadSettings(QWidget):
         close.setCursor(Qt.CursorShape.PointingHandCursor)
         close.clicked.connect(self.close_panel)
         self._close_x = close
+        from gui.search import SettingsSearch
+        self._search = SettingsSearch()
+        self._search.setFixedWidth(190)
         h.addWidget(title)
         h.addStretch()
+        h.addWidget(self._search)
+        h.addSpacing(6)
         h.addWidget(close)
         return w
 
@@ -420,8 +430,62 @@ class MullvadSettings(QWidget):
         stop.setObjectName("closeBtn")
         stop.clicked.connect(self._unexclude)
         lay.addWidget(stop, alignment=Qt.AlignmentFlag.AlignRight)
+
+        lay.addWidget(self._section(_tr("START OUTSIDE THE TUNNEL")))
+        lay.addWidget(self._hint(_tr("These apps start outside the tunnel each time "
+                                     "Entropy Shield opens in Mullvad mode. An app that "
+                                     "is already running is not moved.")))
+        self._auto_list = QListWidget()
+        self._auto_list.setObjectName("appList")
+        self._auto_list.setMinimumHeight(110)
+        lay.addWidget(self._auto_list)
+        row = QHBoxLayout()
+        row.addStretch()
+        rm = QPushButton(_tr("Remove"))
+        rm.setObjectName("closeBtn")
+        rm.clicked.connect(self._remove_auto_app)
+        add = QPushButton(_tr("Add an app…"))
+        add.setObjectName("toolBtn")
+        add.clicked.connect(self._add_auto_app)
+        row.addWidget(rm)
+        row.addWidget(add)
+        lay.addLayout(row)
+        self._show_auto_apps()
         lay.addStretch()
         return w
+
+    def _show_auto_apps(self) -> None:
+        from core.torify.launcher import LaunchError, parse_desktop
+        self._auto_list.clear()
+        for path in cfg().get("mullvad_autostart_apps") or []:
+            try:
+                name, _argv = parse_desktop(path)
+            except (LaunchError, OSError):
+                name = os.path.basename(path) + "  (" + _tr("missing") + ")"
+            it = QListWidgetItem(name)
+            it.setData(Qt.ItemDataRole.UserRole, path)
+            self._auto_list.addItem(it)
+
+    def _add_auto_app(self) -> None:
+        dlg = _AppPicker(self.window())
+        if not (dlg.exec() and dlg.path):
+            return
+        apps_ = list(cfg().get("mullvad_autostart_apps") or [])
+        if dlg.path not in apps_:
+            apps_.append(dlg.path)
+            cfg().set("mullvad_autostart_apps", apps_)
+            cfg().save()
+        self._show_auto_apps()
+
+    def _remove_auto_app(self) -> None:
+        it = self._auto_list.currentItem()
+        if it is None:
+            return
+        path = it.data(Qt.ItemDataRole.UserRole)
+        cfg().set("mullvad_autostart_apps",
+                  [p for p in cfg().get("mullvad_autostart_apps") or [] if p != path])
+        cfg().save()
+        self._show_auto_apps()
 
     def _tab_account(self) -> QWidget:
         w, lay = self._page()

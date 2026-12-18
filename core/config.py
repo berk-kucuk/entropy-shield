@@ -99,6 +99,24 @@ _DEFAULTS: dict = {
     # "entropy": Tor/DNSCrypt/I2P/Onion layers.  "mullvad": the Mullvad VPN app's
     # daemon holds the network instead (core/mullvad.py).  Never both at once.
     "mode": "entropy",
+    # Mullvad settings that leaving Mullvad mode turned off (core.mullvad.release);
+    # switched back on when the user returns to Mullvad mode.
+    "mullvad_restore": {"lockdown": False, "auto_connect": False},
+    # Desktop notifications when a connection comes up, drops or is blocked.
+    "notifications": True,
+    # Location keys ("se", "se got", "se-got-wg-001") starred in the Mullvad list.
+    "mullvad_favorites": [],
+    # .desktop files started outside the Mullvad tunnel when Entropy Shield opens.
+    "mullvad_autostart_apps": [],
+    "mullvad_rotate_minutes": 0,       # 0 = never pick a new server on a timer
+    "trusted_networks": {
+        "enabled":  False,
+        "networks": [],                # [{uuid, name}] NetworkManager profiles
+        "action":   "mullvad",         # what to connect on any other network
+        "disconnect_on_trusted": False,
+    },
+    "history_enabled": True,
+    "onboarded": False,
 }
 
 
@@ -266,6 +284,47 @@ def _serve_dir(v):
     return p
 
 
+def _favorites(v):
+    from core.mullvad import valid_location_key
+    if not isinstance(v, list):
+        raise _Invalid("mullvad_favorites must be a list")
+    out: list[str] = []
+    for k in v[:200]:
+        if valid_location_key(k) and k not in out:
+            out.append(k)
+    return out
+
+
+def _desktop_files(v):
+    """Absolute paths of .desktop files; started through mullvad-exclude."""
+    if not isinstance(v, list):
+        raise _Invalid("mullvad_autostart_apps must be a list")
+    out: list[str] = []
+    for p in v[:32]:
+        if (isinstance(p, str) and p.startswith("/") and p.endswith(".desktop")
+                and "\x00" not in p and len(p) <= 4096 and _clean_line(p) == p
+                and p not in out):
+            out.append(p)
+    return out
+
+
+def _trusted(v):
+    from core.networks import valid_uuid
+    if not isinstance(v, list):
+        raise _Invalid("trusted networks must be a list")
+    out: list[dict] = []
+    seen = set()
+    for n in v[:64]:
+        if not isinstance(n, dict) or not valid_uuid(n.get("uuid")):
+            continue
+        name = n.get("name") if isinstance(n.get("name"), str) else ""
+        name = _clean_line(name)[:64]
+        if n["uuid"] not in seen:
+            seen.add(n["uuid"])
+            out.append({"uuid": n["uuid"], "name": name})
+    return out
+
+
 # Path → validator.  Any key not listed here is checked against the *type* of
 # its default value (see _coerce), which is enough for the plain booleans.
 _VALIDATORS = {
@@ -299,6 +358,11 @@ _VALIDATORS = {
     ("auto_reconnect", "max_attempts"):  _int_range(0, 100),
     ("circuit_renewal_minutes",):        _int_range(0, 10080),
     ("mode",):                           _enum("entropy", "mullvad"),
+    ("mullvad_favorites",):              _favorites,
+    ("mullvad_autostart_apps",):         _desktop_files,
+    ("mullvad_rotate_minutes",):         _int_range(0, 1440),
+    ("trusted_networks", "networks"):    _trusted,
+    ("trusted_networks", "action"):      _enum("mullvad", "entropy"),
 }
 
 

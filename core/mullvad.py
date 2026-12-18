@@ -45,6 +45,9 @@ class Status:
     ip: str = ""
     hostname: str = ""
     error: str = ""
+    latitude: float | None = None    # the exit's city, from Mullvad
+    longitude: float | None = None
+    entry_hostname: str = ""         # multihop entry relay
 
     @property
     def tunnel_up(self) -> bool:
@@ -64,6 +67,7 @@ class Relay:
     hostname: str
     provider: str = ""
     owned: bool = False
+    ipv4: str = ""
 
 
 @dataclass
@@ -164,7 +168,14 @@ def parse_status(raw: str) -> Status:
         city=str(loc.get("city") or ""),
         ip=str(loc.get("ipv4") or loc.get("ipv6") or ""),
         hostname=str(loc.get("hostname") or ""),
+        entry_hostname=str(loc.get("entry_hostname") or ""),
     )
+    try:
+        lat, lon = float(loc["latitude"]), float(loc["longitude"])
+        if -90 <= lat <= 90 and -180 <= lon <= 180:
+            st.latitude, st.longitude = lat, lon
+    except (KeyError, TypeError, ValueError):
+        pass
     if state == "error":
         cause = det.get("cause")
         st.error = cause if isinstance(cause, str) else json.dumps(cause)[:120] if cause else ""
@@ -181,6 +192,12 @@ def status() -> Status:
     except MullvadError as exc:
         # Installed, but the daemon is not running.
         return Status(state="unavailable", error=str(exc))
+
+
+def listen_command() -> list[str]:
+    """``mullvad status --json listen``: the current state, then one JSON
+    line per change, for as long as the daemon runs."""
+    return [CLI, "status", "--json", "listen"]
 
 
 def is_active() -> bool:
@@ -245,7 +262,7 @@ def current_location() -> str:
 
 _COUNTRY_LINE = re.compile(r"^(\S.*?) \(([a-z]{2,4})\)\s*$")
 _CITY_LINE = re.compile(r"^\t(\S.*?) \(([a-z]{2,4})\) @")
-_RELAY_LINE = re.compile(r"^\t\t([a-z0-9-]+) \(.*?\) - hosted by (.+?) \((Mullvad-owned|rented)\)")
+_RELAY_LINE = re.compile(r"^\t\t([a-z0-9-]+) \(([0-9.]*)[^)]*\) - hosted by (.+?) \((Mullvad-owned|rented)\)")
 
 
 def parse_relays(raw: str) -> list[Country]:
@@ -263,13 +280,69 @@ def parse_relays(raw: str) -> list[Country]:
         m = _RELAY_LINE.match(line)
         if m and out and out[-1].cities:
             out[-1].cities[-1].relays.append(
-                Relay(m.group(1), m.group(2), m.group(3) == "Mullvad-owned"))
+                Relay(m.group(1), m.group(3), m.group(4) == "Mullvad-owned", m.group(2)))
     return out
 
 
 def providers(countries: list[Country]) -> list[str]:
     return sorted({r.provider for c in countries for ci in c.cities for r in ci.relays},
                   key=str.lower)
+
+
+def valid_location_key(key: object) -> bool:
+    """A favourite: "se", "se got" or a relay hostname (never anything else
+    reaches the CLI)."""
+    if not isinstance(key, str):
+        return False
+    parts = key.split(" ")
+    if len(parts) == 1:
+        return bool(_CODE.match(parts[0]) or _HOST.match(parts[0]))
+    return len(parts) == 2 and all(_CODE.match(p) for p in parts)
+
+
+def location_parts(key: str) -> tuple[str, str, str]:
+    """A location key → (country, city, hostname) for :func:`set_location`."""
+    if _HOST.match(key):
+        return "", "", key
+    country, _sp, city = key.partition(" ")
+    return country, city, ""
+
+
+# ── latency ───────────────────────────────────────────────────────────────────
+
+_PING_MS = re.compile(r"time[=<]([\d.]+) ?ms")
+
+
+def ping(ip: str, timeout: float = 1.0) -> float | None:
+    """Round trip to a relay in ms (one ICMP echo, no root), None if no answer."""
+    try:
+        addr = ipaddress.IPv4Address(ip)
+    except ValueError:
+        return None
+    exe = shutil.which("ping")
+    if not exe:
+        return None
+    try:
+        r = subprocess.run([exe, "-n", "-q", "-c", "1", "-W", str(max(1, round(timeout))),
+                            str(addr)], capture_output=True, text=True, timeout=timeout + 2)
+    except (subprocess.TimeoutExpired, OSError):
+        return None
+    if r.returncode != 0:
+        return None
+    m = re.search(r"= [\d.]+/([\d.]+)/", r.stdout) or _PING_MS.search(r.stdout)
+    return float(m.group(1)) if m else None
+
+
+def ping_many(relays: "list[Relay]", workers: int = 16) -> dict[str, float]:
+    """hostname → ms for the relays that answered."""
+    from concurrent.futures import ThreadPoolExecutor
+    todo = [r for r in relays if r.ipv4]
+    out: dict[str, float] = {}
+    with ThreadPoolExecutor(max_workers=max(1, min(workers, len(todo) or 1))) as pool:
+        for r, ms in zip(todo, pool.map(lambda x: ping(x.ipv4), todo)):
+            if ms is not None:
+                out[r.hostname] = ms
+    return out
 
 
 # ── settings ──────────────────────────────────────────────────────────────────
@@ -386,38 +459,59 @@ def set_lockdown(on: bool) -> None:
     _run("lockdown-mode", "set", "on" if on else "off")
 
 
-def connect(lockdown: bool) -> None:
-    """Take over the network with Mullvad.  Call only with the Entropy layers off."""
-    set_lockdown(lockdown)
+def connect() -> None:
+    """Take over the network with Mullvad.  Call only with the Entropy layers off.
+
+    Lockdown mode is the user's own Mullvad setting: connecting never changes
+    it (an unread or stale value here once switched it off).
+    """
     _run("connect")
+
+
+def reconnect() -> None:
+    """Pick another relay that matches the location (a new exit IP)."""
+    _run("reconnect")
 
 
 def disconnect() -> None:
     _run("disconnect")
 
 
-def release() -> None:
+def release() -> dict[str, bool]:
     """Give the network back: no tunnel, no lockdown, no auto-connect.
 
     Left on, lockdown keeps blocking all traffic once the tunnel is down, and
     Tor/DNSCrypt/I2P could never reach the internet.  Raises if Mullvad still
     holds the network afterwards, so the caller does not start the Entropy
     layers on top of it.
+
+    Returns the lockdown and auto-connect values it turned off (only those it
+    could read), so :func:`restore` can put them back in Mullvad mode.
     """
     if not available():
-        return
+        return {}
     st = status()
     if st.state == "unavailable":
-        return            # installed but the daemon is not running: nothing to release
+        return {}         # installed but the daemon is not running: nothing to release
+    cur = settings()
+    saved = {k: v for k, v in (("lockdown", cur.lockdown),
+                               ("auto_connect", cur.auto_connect)) if v is not None}
     _run("disconnect")
     _run("lockdown-mode", "set", "off")
     _run("auto-connect", "set", "off")
     # The tunnel takes a moment to come down ("disconnecting").
     for _ in range(20):
         if not is_active():
-            return
+            return saved
         time.sleep(0.25)
     raise MullvadError("Mullvad still holds the network. Disconnect it in Mullvad first.")
+
+
+def restore(saved: dict) -> None:
+    """Put back what :func:`release` turned off (back in Mullvad mode)."""
+    for key in ("lockdown", "auto_connect"):
+        if isinstance(saved.get(key), bool) and saved[key]:
+            set_flag(key, True)
 
 
 # ── settings: writing (always through the CLI) ────────────────────────────────
@@ -552,6 +646,9 @@ def create_account() -> None:
 
 
 def redeem(voucher: str) -> None:
+    # The CLI takes the code only as an argument (no stdin), so it is visible
+    # in /proc for the second or two the command runs.  Accepted: a voucher is
+    # spent the moment this call succeeds.
     v = re.sub(r"[\s-]+", "", voucher).upper()
     if not re.fullmatch(r"[0-9A-Z]{16}", v):
         raise MullvadError("A voucher code is 16 letters and digits.")
@@ -587,6 +684,17 @@ def excluded_pids() -> list[int]:
 
 def unexclude(pid: int) -> None:
     _run("split-tunnel", "delete", str(int(pid)))
+
+
+def launch_excluded_desktop(path: str) -> str:
+    """Start an installed app (its .desktop file) outside the tunnel; returns its name."""
+    from core.torify.launcher import LaunchError, parse_desktop
+    try:
+        name, argv = parse_desktop(path)
+    except LaunchError as exc:
+        raise MullvadError(str(exc))
+    launch_excluded(argv)
+    return name
 
 
 def launch_excluded(argv: list[str]) -> None:

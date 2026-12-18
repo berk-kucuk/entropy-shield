@@ -183,6 +183,23 @@ QLabel#statusBadge[state="error"] {{
     color: {_hex(red)}; background: transparent; border-color: {rgba(red, 70)};
 }}
 
+QLabel#statusChip {{
+    font-size: {px(c, 11)}; font-weight: 600; color: {c['text_muted']};
+    background: {ghost}; border: 1px solid {border};
+    border-radius: 9px; padding: 1px 8px;
+}}
+QLabel#statusChip[kind="time"] {{
+    color: {_hex(c['status_ok'])}; border-color: {rgba(c['status_ok'], 60)};
+    background: {rgba(c['status_ok'], 14)};
+}}
+
+QLabel#leakName {{ font-size: {px(c, 13)}; font-weight: 700; color: {c['text']}; }}
+QLabel#leakMsg {{ font-size: {px(c, 12)}; color: {c['text_muted']}; }}
+QLabel#leakDetail {{ font-size: {px(c, 11)}; color: {c['text_dim']}; }}
+
+QLabel#emptyTitle {{ font-size: {px(c, 15)}; font-weight: 700; color: {c['text']}; }}
+QLabel#emptyText {{ font-size: {px(c, 12)}; color: {c['text_muted']}; }}
+
 /* ── section headers inside panels ── */
 QLabel#sectionTitle {{
     font-size: {px(c, 11)}; font-weight: 700; letter-spacing: 1.4px;
@@ -268,6 +285,13 @@ QPushButton#modeBtn:checked {{
     background: {_hex(acc)}; border-color: {_hex(acc)}; color: {on_acc}; font-weight: 700;
 }}
 QPushButton#modeBtn:disabled {{ color: {c['text_dim']}; }}
+QPushButton#smallPrimaryBtn {{
+    background: {rgba(acc, 245)}; color: {c['on_accent']};
+    border: none; border-radius: 10px; padding: 0 16px;
+    font-size: {px(c, 13)}; font-weight: 600;
+}}
+QPushButton#smallPrimaryBtn:hover {{ background: {rgba(acc, 225)}; }}
+QPushButton#smallPrimaryBtn:pressed {{ background: {rgba(acc, 195)}; }}
 QPushButton#ghostBtn {{
     background: transparent; border: 1px solid transparent;
     border-radius: {rs}px; color: {c['text_muted']};
@@ -280,6 +304,10 @@ QLabel#countBadge {{
     border-radius: {rp}px; padding: 1px 7px;
 }}
 QLabel#logPreview {{ font-size: {px(c, 11)}; color: {c['text_dim']}; }}
+QLabel#logDot {{ border-radius: 4px; background: {c['text_dim']}; }}
+QLabel#logDot[level="ok"]   {{ background: {_hex(c['status_ok'])}; }}
+QLabel#logDot[level="warn"] {{ background: #eab308; }}
+QLabel#logDot[level="err"]  {{ background: {_hex(c['status_bad'])}; }}
 
 /* ── log ── */
 QTextEdit#log {{
@@ -413,4 +441,59 @@ QScrollBar::handle:horizontal {{ background: {c['scrollbar']}; border-radius: 4p
 QScrollBar::handle:horizontal:hover, QScrollBar::handle:horizontal:pressed {{ background: rgba(255,255,255,0.32); }}
 QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal,
 QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal {{ width: 0; background: none; }}
+
+/* ── 4.7: profiles, guide, problems, search, history ── */
+QPushButton#modeIconBtn {{
+    background: transparent; border: {bw}px solid transparent;
+    border-radius: {rs}px; min-height: 30px; padding: 0;
+}}
+QPushButton#modeIconBtn:hover {{ background: {hover}; border-color: {border}; }}
+QMenu#profileMenu {{
+    background: {rgba(c['glass_strong'], 250)};
+    border: 1px solid {border}; border-radius: {rs + 2}px; padding: 6px;
+}}
+QPushButton#profileItem {{
+    background: transparent; border: 1px solid transparent;
+    border-radius: {rs}px; text-align: left;
+}}
+QPushButton#profileItem:hover {{ background: {hover}; border-color: {border}; }}
+QPushButton#profileItem:checked {{ background: {rgba(acc, 26)}; border-color: {rgba(acc, 70)}; }}
+QLabel#profileTitle {{ font-size: {px(c, 13)}; font-weight: 700; color: {c['text']}; }}
+QLabel#profileText {{ font-size: {px(c, 11)}; color: {c['text_muted']}; }}
+QPushButton#fixBtn {{
+    background: {ghost}; border: 1px solid {border}; border-radius: {rs}px;
+    color: {c['text']}; font-size: {px(c, 11)}; font-weight: 600;
+    padding: 5px 12px; min-height: 18px;
+}}
+QPushButton#fixBtn:hover {{ background: {press}; border-color: {rgba(acc, 120)}; }}
+QPushButton#fixBtn:disabled {{ color: {c['text_dim']}; }}
+QLabel#onbTitle {{ font-size: {px(c, 20)}; font-weight: 700; color: {c['text']}; }}
+QLabel#onbText {{ font-size: {px(c, 12)}; color: {c['text_muted']}; }}
+QLabel#onbState {{ font-size: {px(c, 12)}; color: {c['text']}; }}
+QPushButton#choiceCard {{
+    background: {ghost}; border: 1px solid {border}; border-radius: {r}px;
+    text-align: left; padding: 0;
+}}
+QPushButton#choiceCard:hover {{ background: {hover}; border-color: rgba(255,255,255,0.22); }}
+QPushButton#choiceCard:checked {{ background: {rgba(acc, 22)}; border: 1px solid {rgba(acc, 170)}; }}
+QLabel#choiceIcon {{ background: rgba(255,255,255,0.06); border-radius: 18px; }}
+QLabel#choiceTitle {{ font-size: {px(c, 14)}; font-weight: 700; color: {c['text']}; }}
+QLabel#choiceText {{ font-size: {px(c, 11)}; color: {c['text_muted']}; }}
+QLabel#tipIcon {{
+    background: rgba(255,255,255,0.06); border: 1px solid {border}; border-radius: 15px;
+}}
+QFrame#problemBanner {{
+    background: rgba(18,10,10,0.97);
+    border: 1px solid {rgba(red, 110)}; border-radius: {r}px;
+}}
+QLabel#problemTitle {{ font-size: {px(c, 13)}; font-weight: 700; color: {c['text']}; }}
+QLabel#problemText {{ font-size: {px(c, 11)}; color: {c['text_muted']}; }}
+QLineEdit#searchField {{
+    border-radius: 16px; padding: 4px 10px; font-size: {px(c, 12)};
+}}
+QLabel[match="true"] {{ color: {c['text']}; font-weight: 700; text-decoration: underline; }}
+QFrame#historyRow {{ background: {ghost}; border-radius: {rs}px; }}
+QLabel#historyWhen {{ font-size: {px(c, 11)}; color: {c['text_dim']}; font-family: monospace; }}
+QLabel#historyWhere {{ font-size: {px(c, 12)}; color: {c['text']}; }}
+QLabel#historyDur {{ font-size: {px(c, 11)}; color: {c['text_muted']}; font-weight: 600; }}
 """

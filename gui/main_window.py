@@ -4,9 +4,11 @@ import os
 import math
 import json
 import select
+import shutil
 import subprocess
 import datetime
 import html
+import time
 import re
 from pathlib import Path
 
@@ -14,14 +16,15 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from PyQt6.QtWidgets import (
     QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QFrame,
-    QPushButton, QLabel, QTextEdit, QSizePolicy,
+    QPushButton, QLabel, QTextEdit, QSizePolicy, QMenu, QWidgetAction,
 )
 from PyQt6.QtCore import (
-    Qt, QThread, pyqtSignal, QTimer, QPoint, QPointF, QRectF,
+    Qt, QThread, pyqtSignal, QTimer, QPoint, QPointF, QRectF, QProcess, QUrl,
 )
 from PyQt6.QtGui import (
     QTextCursor, QPainter, QColor, QPen, QIcon, QPixmap, QImage, QFont,
     QPainterPath, QRadialGradient, QLinearGradient, QGuiApplication,
+    QDesktopServices,
 )
 
 import gui.themes as themes
@@ -29,7 +32,7 @@ from gui import icons
 from gui.i18n import _ as _tr, current as _current_language
 from gui.themes import current as theme, build_qss
 from gui.widgets import (
-    GlassPanel, LayerRow, Spinner, StatusRing, NetSpeedGraph, set_backdrop,
+    GlassPanel, LayerRow, Spinner, DustEmblem, DustHero, NetSpeedGraph, set_backdrop,
     window_radius, grain,
 )
 from gui.settings_panel import SettingsPanel
@@ -37,6 +40,9 @@ from gui.torify_panel import RunAppDialog, TorifyPanel
 from gui.mullvad_panel import MullvadPanel
 from gui.mullvad_settings import MullvadSettings
 from core.torify import apps as torify_apps
+from core import mullvad, worldmap, history, networks, profiles, remote
+from gui.overlays import Onboarding, ProblemBanner
+from gui.leak_card import LeakResultCard, summary as leak_summary
 from core.config import cfg, cfg_port
 from core.updater import VERSION
 import core.browser as browser
@@ -383,16 +389,17 @@ class _LeakTestWorker(QThread):
     progress = pyqtSignal(str)
     done     = pyqtSignal(list)
 
-    def __init__(self, socks_port: int, dns_port: int):
+    def __init__(self, socks_port: int, dns_port: int, tests=None):
         super().__init__()
         self._socks = socks_port
         self._dns   = dns_port
+        self._tests = tests          # Mullvad mode passes its own
 
     def run(self) -> None:
         from core.leak_test import LeakTester
         tester  = LeakTester(self._socks, self._dns)
         results = []
-        tests = [
+        tests = self._tests or [
             tester.test_tor_exit,
             tester.test_dns_leak,
             tester.test_ipv6_leak,
@@ -840,6 +847,10 @@ class MainWindow(QMainWindow):
         # daemon holds the network).  The two never run at the same time.
         self._mode: str = cfg().get("mode")
         self._mode_switching: bool = False
+        self._after_disconnect = None          # run once the Entropy layers are down
+        self._entropy_since: float | None = None
+        self._mullvad_since: float | None = None
+        self._runner_dead = False
 
         # Debounce timer: merges rapid card toggles into one reconnect
         self._layer_change_timer = QTimer(self)
@@ -889,6 +900,23 @@ class MainWindow(QMainWindow):
             self._glow_frame, self._append_log, lambda: self._mullvad.relays)
         self._mullvad_settings.changed.connect(self._mullvad.reload)
         self._mullvad.settings_requested.connect(self._open_mullvad_settings)
+        self._leak_card = LeakResultCard(self._glow_frame, rerun=self._rerun_leak_test)
+        self._mullvad.favorites_changed.connect(self._tray_update_menu)
+        self._problem = ProblemBanner(self._glow_frame)
+        self._onboarding = Onboarding(self._glow_frame, self._mode)
+        self._onboarding.finished.connect(self._on_onboarding_done)
+        self._settings.guide_requested.connect(self._open_onboarding)
+        self._hist_open = None
+        self._remote_sent = None
+        self._remote_since = None
+        self._rotate_timer = QTimer(self)
+        self._rotate_timer.timeout.connect(self._rotate_mullvad)
+        self._net_proc: QProcess | None = None
+        self._net_state = ""
+        self._nets_now: list = []
+        self._net_check_timer = QTimer(self, singleShot=True, interval=1500)
+        self._net_check_timer.timeout.connect(self._check_network)
+        self._remote = remote.Server(self.run_remote_command, self)
 
         self._build_tray()
         self._append_log(f"[>] Entropy Shield v{VERSION} ready.")
@@ -913,6 +941,10 @@ class MainWindow(QMainWindow):
 
         if cfg().get("auto_connect"):
             QTimer.singleShot(1600, self._auto_connect)
+        QTimer.singleShot(3000, self._start_excluded_apps)
+        QTimer.singleShot(2500, self._start_network_watch)
+        if not cfg().get("onboarded"):
+            QTimer.singleShot(500, self._open_onboarding)
 
     def _check_daemon_ready(self) -> None:
         """Surface a clear warning if the privileged daemon can't be reached.
@@ -924,6 +956,8 @@ class MainWindow(QMainWindow):
         try:
             client = DaemonClient.connect(timeout=2.0)
             client.close()
+            if hasattr(self, "_problem"):
+                self._problem.clear("daemon")
             return  # daemon reachable — all good, stay quiet
         except DaemonError as exc:
             msg = str(exc)
@@ -939,12 +973,23 @@ class MainWindow(QMainWindow):
                 "then reopen Entropy Shield. Connect will fail until then.")
             self._set_status("error", "RE-LOGIN NEEDED",
                              _tr("Not in 'entropy-shield' group yet"))
+            self._problem.show_problem(
+                "daemon", _tr("Log out and back in once"),
+                _tr("Entropy Shield was just installed, and your account joins its "
+                    "group at the next login. Until then the Entropy layers cannot start."),
+                [(_tr("Check again"), self._check_daemon_ready, False)])
         else:
             self._append_log(
                 "[!] Privileged daemon is not running. Start it with:  "
                 "sudo systemctl enable --now entropy-shield")
             self._set_status("error", "DAEMON OFFLINE",
                              _tr("Privileged backend unreachable"))
+            self._problem.show_problem(
+                "daemon", _tr("The Entropy Shield service is not running"),
+                _tr("Start it in a terminal:") + "  sudo systemctl enable --now entropy-shield",
+                [(_tr("Copy command"), lambda: QGuiApplication.clipboard().setText(
+                    "sudo systemctl enable --now entropy-shield"), True),
+                 (_tr("Check again"), self._check_daemon_ready, False)])
 
     # ── glow ──────────────────────────────────────────────────
 
@@ -971,14 +1016,32 @@ class MainWindow(QMainWindow):
     # ── theme ─────────────────────────────────────────────────
 
     def _notify(self, title: str, body: str, ms: int = 3500) -> None:
-        """Send a desktop notification via the tray helper."""
-        self._tray_send(f"notify:{title}|{body}|{ms}")
+        """A desktop notification: through the tray helper, or notify-send when
+        there is no tray.  Off when the user turned notifications off."""
+        if not cfg().get("notifications"):
+            return
+        # One line each, and no "|": that separates the fields for the tray.
+        title, body = (" ".join(str(t).replace("|", "/").split()) for t in (title, body))
+        if self._tray_proc and self._tray_proc.poll() is None:
+            self._tray_send(f"notify:{title}|{body}|{ms}")
+            return
+        exe = shutil.which("notify-send")
+        if exe:
+            try:
+                subprocess.Popen([exe, "-a", "Entropy Shield", "-t", str(ms), "--",
+                                  title, body], stdin=subprocess.DEVNULL,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            except OSError:
+                pass
 
     def _apply_theme(self) -> None:
         themes.set_theme(cfg().get("theme"))
         self.setStyleSheet(build_qss(theme()))
 
     def _on_settings_saved(self) -> None:
+        self._net_state = ""                 # re-apply the network rules
+        self._net_check_timer.start()
+        self._tray_refresh()                 # rotation timer, history
         self._apply_theme()
         theme_name = cfg().get("theme")
         logo_path  = _logo_for_theme(theme_name)
@@ -1026,6 +1089,10 @@ class MainWindow(QMainWindow):
         self._mullvad = MullvadPanel(self._append_log)
         self._mullvad.status_changed.connect(self._on_mullvad_status)
         self._mullvad.busy_changed.connect(self._on_mullvad_busy)
+        self._mullvad.leak_test_requested.connect(self._on_mullvad_leak_test)
+        self._mullvad.tor_browser_requested.connect(self._on_open_tor_browser)
+        self._mullvad.tor_terminal_requested.connect(self._on_open_proxy_terminal)
+        self._mullvad.tor_app_requested.connect(self._on_run_app)
         content.addWidget(self._mullvad)
         self._browser_panel = self._build_browser_row()
         content.addWidget(self._browser_panel)
@@ -1040,16 +1107,16 @@ class MainWindow(QMainWindow):
             b.setFocusPolicy(Qt.FocusPolicy.TabFocus)
 
     def _build_status_area(self) -> QWidget:
-        hero = GlassPanel()
+        hero = DustHero()
         col = QVBoxLayout(hero)
         col.setContentsMargins(18, 16, 18, 14)
         col.setSpacing(10)
 
         top = QHBoxLayout()
-        top.setSpacing(18)
-        self._status_ring = StatusRing(96)
-        self._status_ring.set_state("off")
-        top.addWidget(self._status_ring)
+        top.setSpacing(20)
+        self._status_ring = DustEmblem(104)
+        hero.attach(self._status_ring)
+        top.addWidget(self._status_ring, 0, Qt.AlignmentFlag.AlignVCenter)
 
         text = QVBoxLayout()
         text.setSpacing(4)
@@ -1071,16 +1138,36 @@ class MainWindow(QMainWindow):
         self._status_sub.setObjectName("statusSub")
         self._status_sub.setWordWrap(True)
 
+        # Facts about the live connection: how long it has been up, the
+        # server, the protections in force.  Empty while disconnected.
+        self._chips_box = QWidget()
+        self._chips_box.setFixedHeight(22)
+        self._chips_row = QHBoxLayout(self._chips_box)
+        self._chips_row.setContentsMargins(0, 2, 0, 0)
+        self._chips_row.setSpacing(5)
+        self._chips_row.addStretch()
+        self._uptime_since: float | None = None
+        self._uptime_timer = QTimer(self)
+        self._uptime_timer.timeout.connect(self._update_chips)
+
         text.addStretch()
         text.addLayout(badge_row)
         text.addWidget(self._status_lbl)
         text.addWidget(self._status_sub)
+        text.addWidget(self._chips_box)
         text.addStretch()
+        # Centred on the emblem's midline whatever the font sizes; the chip
+        # row is hidden while empty so it does not push the text up.
         top.addLayout(text, stretch=1)
+        top.setAlignment(text, Qt.AlignmentFlag.AlignVCenter)
         col.addLayout(top)
 
-        self._speed_bar = NetSpeedGraph()
-        col.addWidget(self._speed_bar)
+        # The card draws the last minute's traffic itself; this widget only
+        # measures it and is never shown.
+        self._speed_bar = NetSpeedGraph(hero)
+        self._speed_bar.sample.connect(hero.add_traffic)
+        self._speed_bar.sample.connect(self._on_traffic)
+        self._hero = hero
         col.addSpacing(2)
         col.addWidget(self._build_connect_row())
 
@@ -1120,10 +1207,21 @@ class MainWindow(QMainWindow):
             b.clicked.connect(lambda _c, m=mode: self._on_mode_clicked(m))
             row.addWidget(b)
             self._mode_btns[mode] = b
+        prof = QPushButton()
+        prof.setObjectName("modeIconBtn")
+        prof.setToolTip(_tr("Profiles"))
+        prof.setCursor(Qt.CursorShape.PointingHandCursor)
+        prof.setFixedWidth(40)
+        prof.setIconSize(icons.qsize(16))
+        prof.clicked.connect(self._show_profile_menu)
+        self._profile_btn = prof
+        row.addWidget(prof)
         return panel
 
     def _show_mode(self, mode: str) -> None:
-        """Show one mode's controls.  Does not touch the network."""
+        """Show one mode's controls.  Does not touch the network: whatever
+        is connected stays connected until Connect is pressed in the other
+        mode."""
         self._mode = mode
         self._mullvad_shown = None
         mullvad_on = mode == "mullvad"
@@ -1131,22 +1229,66 @@ class MainWindow(QMainWindow):
             b.setChecked(m == mode)
         self._cards_panel.setVisible(not mullvad_on)
         self._browser_panel.setVisible(not mullvad_on)
-        self._torify_panel.setEnabled(not mullvad_on)
         self._mullvad.setVisible(mullvad_on)
         if mullvad_on:
             self._mullvad.activate()
+            self._on_mullvad_status(self._mullvad.status)
         else:
-            self._mullvad.deactivate()
-            self._connect_btn.setChecked(False)
-            self._connect_btn.setText(_tr("Connect"))
-            self._connect_btn.setEnabled(True)
-            self._set_glow("off")
-            self._set_status("off", "DISCONNECTED", _tr("Select layers and connect"))
-            self._speed_bar.set_active(False)
-            self._tray_send("disconnected")
+            # Keep following Mullvad's state: the card says when its tunnel
+            # is still up, and Connect has to take it down first.
+            self._mullvad.activate_stream_only()
+            self._render_entropy_state()
         if hasattr(self, "_log_panel"):
             self._apply_stretch()
         self._refit()
+
+    def _render_entropy_state(self) -> None:
+        """The status card and button in Entropy mode, from the real state."""
+        if self._worker is not None or self._mode != "entropy":
+            return                  # a connect/disconnect owns the card
+        self._connect_btn.setEnabled(True)
+        if self._connected:
+            self._connect_btn.setChecked(True)
+            self._connect_btn.setText(_tr("Disconnect"))
+            self._set_glow("on")
+            self._uptime_since = self._entropy_since
+            self._set_status("on", "PROTECTED", _layer_label(self._active_layers))
+            self._set_chip_extra([_tr("Kill switch")] if cfg().get("kill_switch") else [])
+        else:
+            self._connect_btn.setChecked(False)
+            self._connect_btn.setText(_tr("Connect"))
+            st = self._mullvad.status
+            if st.state == "connected":
+                where = ", ".join(x for x in (st.city, st.country) if x)
+                self._set_glow("on")
+                self._uptime_since = self._mullvad_since
+                self._set_status("on", "PROTECTED", _tr(
+                    "Mullvad VPN is still on ({location}). Connect switches "
+                    "to the Entropy layers.", location=where or "?"))
+                self._set_chip_extra([st.hostname] if st.hostname else [])
+            elif st.tunnel_up or st.state == "error" or st.locked_down:
+                self._set_glow("error")
+                self._set_status("error", "BLOCKED", _tr(
+                    "Mullvad is blocking traffic. Connect switches to the "
+                    "Entropy layers."))
+            else:
+                self._set_glow("off")
+                self._set_status("off", "DISCONNECTED", _tr("Select layers and connect"))
+        self._tray_refresh()
+
+    def _tray_refresh(self) -> None:
+        """Tray lenses from what is really running, whichever mode is shown."""
+        self._tray_update_menu()
+        st = self._mullvad.status
+        if self._connected or st.state == "connected":
+            overall = "connected"
+        elif self._runner_dead or st.state in ("connecting", "error") or st.locked_down:
+            overall = "blocked"
+        else:
+            overall = "disconnected"
+        self._tray_send(overall)
+        if hasattr(self, "_remote"):
+            self._after_state_change(overall)
 
     def _on_mode_clicked(self, mode: str) -> None:
         # The buttons are checkable; keep the display on the current mode until
@@ -1155,32 +1297,58 @@ class MainWindow(QMainWindow):
             b.setChecked(m == self._mode)
         if mode == self._mode or self._mode_switching:
             return
-        if self._connected or self._worker is not None:
-            self._append_log("[!] Disconnect the Entropy layers before switching to Mullvad.")
+        if self._worker is not None or self._mullvad.busy:
+            self._append_log("[!] Wait for the current connection step to finish.")
             return
-        if mode == "mullvad":
-            self._append_log("[>] Mullvad mode: the Entropy layers stay off.")
-            self._finish_mode_switch("mullvad")
+        if mode == "mullvad" and not self._connected:
+            # Lockdown and auto-connect were switched off for the Entropy
+            # layers; with nothing of theirs running they can come back now.
+            self._mullvad.restore(self._take_mullvad_restore())
+        self._finish_mode_switch(mode)
+
+    def _take_mullvad_restore(self) -> dict:
+        saved = {k: cfg().get("mullvad_restore", k) is True
+                 for k in ("lockdown", "auto_connect")}
+        for key in saved:
+            cfg().set("mullvad_restore", key, False)
+        return saved
+
+    def _release_mullvad_then(self, then) -> None:
+        """Take Mullvad off the network (tunnel and lockdown) and run *then*:
+        Tor and DNSCrypt cannot start on top of Mullvad's firewall."""
+        if not mullvad.available():
+            then()
             return
-        # Leaving Mullvad: its tunnel and lockdown must be gone first, or Tor and
-        # DNSCrypt would start on top of Mullvad's firewall.
         self._mode_switching = True
         self._set_mode_buttons_enabled(False)
-        self._mullvad.release(self._on_mullvad_released)
+        self._connect_btn.setEnabled(False)
+        self._spinner.start()
+        self._set_glow("connecting")
+        self._set_status("connecting", "CONNECTING...", _tr("Turning Mullvad VPN off…"))
 
-    def _on_mullvad_released(self, ok: bool, err: str) -> None:
-        self._mode_switching = False
-        self._set_mode_buttons_enabled(True)
-        if not ok:
-            self._append_log(f"[ERR] Mullvad: {err}")
-            return
-        self._append_log("[OK] Mullvad disconnected; the Entropy layers can be used.")
-        self._finish_mode_switch("entropy")
+        def done(ok: bool, err: str, saved: dict) -> None:
+            self._mode_switching = False
+            self._set_mode_buttons_enabled(True)
+            self._spinner.stop()
+            self._connect_btn.setEnabled(True)
+            if not ok:
+                self._append_log(f"[ERR] Mullvad: {err}")
+                self._connect_btn.setChecked(False)
+                self._render_entropy_state()
+                return
+            # Remember what was on, to switch it back on in Mullvad mode.
+            for key in ("lockdown", "auto_connect"):
+                if saved.get(key):
+                    cfg().set("mullvad_restore", key, True)
+            self._append_log("[OK] Mullvad disconnected; starting the Entropy layers.")
+            then()
+        self._mullvad.release(done)
 
     def _finish_mode_switch(self, mode: str) -> None:
         cfg().set("mode", mode)
         cfg().save()
         self._show_mode(mode)
+        self._start_excluded_apps()
 
     def _set_mode_buttons_enabled(self, enabled: bool) -> None:
         for b in self._mode_btns.values():
@@ -1192,8 +1360,17 @@ class MainWindow(QMainWindow):
             return
         if self._mullvad.status.tunnel_up:
             self._mullvad.disconnect_vpn()
+        elif self._connected:
+            # The Entropy layers are still on: stop them, then connect Mullvad.
+            self._append_log("[>] Stopping the Entropy layers to connect Mullvad…")
+            self._after_disconnect = self._connect_mullvad_after_entropy
+            self._start_worker("disconnect", {})
         else:
             self._mullvad.connect_vpn()
+
+    def _connect_mullvad_after_entropy(self) -> None:
+        self._mullvad.restore(self._take_mullvad_restore())
+        self._mullvad.connect_vpn()
 
     def _on_mullvad_busy(self, busy: bool) -> None:
         if self._mode != "mullvad":
@@ -1204,8 +1381,19 @@ class MainWindow(QMainWindow):
             self._spinner.stop()
 
     def _on_mullvad_status(self, st) -> None:
+        if st.state == "connected":
+            if self._mullvad_since is None:
+                self._mullvad_since = time.monotonic()
+        else:
+            self._mullvad_since = None
         if self._mode != "mullvad":
+            # Entropy mode shows whether Mullvad still holds the network.
+            key = (st.state, st.locked_down, st.city, st.hostname)
+            if key != getattr(self, "_mullvad_bg_key", None):
+                self._mullvad_bg_key = key
+                self._render_entropy_state()
             return
+        self._mullvad_bg_key = None
         where = ", ".join(x for x in (st.city, st.country) if x)
         if st.state == "connected":
             sub = _tr("Mullvad · {location}", location=where or "?")
@@ -1227,20 +1415,46 @@ class MainWindow(QMainWindow):
         else:
             state, title, btn = "off", "DISCONNECTED", _tr("Connect")
             sub = _tr("Mullvad is disconnected")
+        if self._connected and not st.tunnel_up and st.state != "error":
+            # The Entropy layers are still running from Entropy mode.
+            state, title, btn = "on", "PROTECTED", _tr("Connect")
+            sub = _tr("The Entropy layers are still on ({layers}). Connect "
+                      "switches to Mullvad.", layers=_layer_label(self._active_layers))
         # The log's last line is what the folded Activity bar shows: say when
         # Mullvad actually connects, drops or blocks, not only "Connecting…".
         key = (st.state, st.locked_down, where, st.ip)
         if key != getattr(self, "_mullvad_logged", None):
             prev = getattr(self, "_mullvad_logged", None)
             self._mullvad_logged = key
+            was = prev[0] if prev else None
             if st.state == "connected":
                 self._append_log(f"[OK] Mullvad connected: {where or '?'}"
                                  + (f" ({st.ip})" if st.ip else ""))
+                if prev is not None and (was != "connected" or prev[2] != where):
+                    self._notify(_tr("Connected"), _tr("Mullvad · {location}",
+                                                       location=where or "?"))
             elif st.state == "error":
                 self._append_log(f"[ERR] Mullvad: {st.error or 'error, traffic blocked'}")
+                if was != "error":
+                    self._notify(_tr("Mullvad error"),
+                                 st.error or _tr("Traffic is blocked."), 6000)
+                    self._problem.show_problem(
+                        "mullvad", _tr("Mullvad cannot connect"),
+                        _tr("Your traffic is blocked until it connects, so nothing "
+                            "leaks. Mullvad says: {reason}",
+                            reason=st.error or "?"),
+                        [(_tr("Try again"), lambda: self._mullvad.run_job(mullvad.reconnect), True),
+                         (_tr("Disconnect"), self._mullvad.disconnect_vpn, False),
+                         (_tr("Mullvad settings"), self._open_mullvad_settings, False)])
             elif st.state == "disconnected" and prev is not None:
                 self._append_log("[MULLVAD] Disconnected — lockdown mode is blocking traffic."
                                  if st.locked_down else "[MULLVAD] Disconnected.")
+                if was in ("connected", "connecting", "error") \
+                        and not self._mullvad.user_disconnected_recently():
+                    self._notify(_tr("Mullvad disconnected"),
+                                 _tr("Lockdown mode is blocking all traffic.")
+                                 if st.locked_down else
+                                 _tr("Your traffic is no longer protected."), 6000)
         up = st.tunnel_up or st.state == "error"
         self._connect_btn.setChecked(up)
         self._connect_btn.setText(btn)
@@ -1248,13 +1462,18 @@ class MainWindow(QMainWindow):
         if (state, title, sub) != getattr(self, "_mullvad_shown", None):
             self._mullvad_shown = (state, title, sub)
             self._set_glow(state)
+            self._uptime_since = (self._mullvad_since if st.state == "connected"
+                                  else self._entropy_since if state == "on" else None)
             self._set_status(state, title, sub)
-            self._speed_bar.set_active(st.state == "connected")
-            self._tray_send("connected" if st.state == "connected" else "disconnected")
-        # The Entropy side may not start while Mullvad holds the network.
-        self._mode_btns["entropy"].setToolTip(
-            _tr("Switching disconnects Mullvad and turns off its lockdown mode.")
-            if up or st.locked_down else _tr("Tor, DNSCrypt, I2P and the onion server."))
+        self._tray_refresh()
+        if st.state == "connected":
+            s = self._mullvad.settings
+            self._set_chip_extra(
+                ([st.hostname] if st.hostname else [])
+                + [name for name, on in ((_tr("Multihop"), s.multihop),
+                                         ("DAITA", s.daita),
+                                         (_tr("Quantum-resistant"), s.quantum),
+                                         (_tr("Lockdown"), s.lockdown)) if on])
 
     def _build_cards(self) -> QWidget:
         panel = GlassPanel()
@@ -1386,6 +1605,12 @@ class MainWindow(QMainWindow):
         lbl.setObjectName("sectionTitle")
         self._log_count = QLabel("0")
         self._log_count.setObjectName("countBadge")
+        # Colour of the last line's kind (error, warning, success), shown
+        # while the log is folded.
+        self._log_dot = QLabel()
+        self._log_dot.setObjectName("logDot")
+        self._log_dot.setFixedSize(8, 8)
+        self._log_dot.hide()
         self._log_preview = QLabel("")
         self._log_preview.setObjectName("logPreview")
         self._log_preview.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
@@ -1399,6 +1624,13 @@ class MainWindow(QMainWindow):
         exp_btn.setToolTip(_tr("Save the activity log to a file in your home folder."))
         exp_btn.clicked.connect(self._export_log)
 
+        self._log_errors_only = QPushButton(_tr("Problems only"))
+        self._log_errors_only.setObjectName("ghostBtn")
+        self._log_errors_only.setCheckable(True)
+        self._log_errors_only.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._log_errors_only.setToolTip(_tr("Show only errors and warnings."))
+        self._log_errors_only.toggled.connect(lambda _on: self._rerender_log())
+
         self._log_toggle = QPushButton(" " + _tr("Hide"))
         self._log_toggle.setIconSize(icons.qsize(14))
         self._log_toggle.setObjectName("ghostBtn")
@@ -1407,8 +1639,11 @@ class MainWindow(QMainWindow):
 
         hdr.addWidget(lbl)
         hdr.addWidget(self._log_count)
+        hdr.addSpacing(2)
+        hdr.addWidget(self._log_dot, 0, Qt.AlignmentFlag.AlignVCenter)
         hdr.addWidget(self._log_preview, stretch=1)
         hdr.addStretch()
+        hdr.addWidget(self._log_errors_only)
         hdr.addWidget(exp_btn)
         hdr.addWidget(self._log_toggle)
 
@@ -1431,15 +1666,31 @@ class MainWindow(QMainWindow):
         for b in self._tool_btns:
             b.setIcon(icons.icon(b.property("icon_name"), c["text"], disabled=c["text_dim"]))
         self._log_export.setIcon(icons.icon("download", c["text_muted"]))
+        if hasattr(self, "_profile_btn"):
+            self._profile_btn.setIcon(icons.icon("layers", c["text_muted"]))
         open_ = not self._log_widget.isHidden()
         self._log_toggle.setIcon(icons.icon(
             "chevron-down" if open_ else "chevron-right", c["text_muted"]))
 
-    def _entropy_height(self) -> int:
+    def _entropy_height(self, fresh: bool = False) -> int:
         """Height the content needs in the Entropy layout, whichever mode is
         on screen: the Mullvad mode reuses it, so the window never changes
-        size between modes.  Measured by briefly laying the Entropy panels out
-        (no event loop runs in between, so nothing is painted)."""
+        size between modes.
+
+        Measured once (by briefly laying the Entropy panels out; no event loop
+        runs in between, so nothing is painted) and then reused: right after a
+        mode switch the status card still holds the other mode's text, which
+        made the measurement too tall.  *fresh* re-measures, for when the
+        Entropy layout itself changes (the connection tools appear)."""
+        cached = getattr(self, "_entropy_h_cache", None)
+        if cached and not fresh:
+            return cached
+        h = self._measure_entropy_height()
+        if getattr(self, "_fitted_once", False):     # sizes are final once shown
+            self._entropy_h_cache = h
+        return h
+
+    def _measure_entropy_height(self) -> int:
         mullvad = getattr(self, "_mullvad", None)       # not built yet on the first call
         if mullvad is None or mullvad.isHidden():
             return self._glow_frame.sizeHint().height()
@@ -1453,26 +1704,29 @@ class MainWindow(QMainWindow):
             self._browser_panel.setVisible(False)
             mullvad.setVisible(True)
 
-    def _fit_height(self) -> None:
+    def _fit_height(self, fresh: bool = False) -> None:
         """Size the window to the Entropy layout (the log folded), within the screen."""
         scr = QGuiApplication.primaryScreen()
         top = scr.availableGeometry().height() - 40 if scr else 900
-        want = self._entropy_height()
+        want = self._entropy_height(fresh)
         self.resize(self.width(), max(self.minimumHeight(), min(want, top)))
 
     def showEvent(self, e) -> None:
         super().showEvent(e)
         # Fonts and the stylesheet are final only once the window is shown;
-        # sizes measured during construction come out too tall.
-        self._refit()
+        # sizes measured during construction come out too tall.  Only on the
+        # first show: a restore from the tray keeps the height the user chose.
+        if not getattr(self, "_fitted_once", False):
+            self._fitted_once = True
+            self._refit(fresh=True)
 
-    def _refit(self) -> None:
+    def _refit(self, fresh: bool = False) -> None:
         """Re-fit the height after panels appear or disappear (mode switch,
         connection tools), once the layout has settled.  Leaves the window
         alone while the log is open: then the user chose a taller window."""
         log = getattr(self, "_log_widget", None)
         if log is not None and log.isHidden():
-            QTimer.singleShot(0, self._fit_height)
+            QTimer.singleShot(0, lambda: self._fit_height(fresh))
 
     def _apply_stretch(self) -> None:
         """Give the window's spare height to the open log, else to the Mullvad
@@ -1495,6 +1749,8 @@ class MainWindow(QMainWindow):
                                           min(top, self.height() + delta)))
         self._log_widget.setVisible(show)
         self._log_preview.setVisible(not show)
+        self._log_errors_only.setVisible(show)
+        self._update_log_dot()
         self._log_toggle.setText(" " + _tr("Hide") if show else " " + _tr("Show"))
         self._refresh_icons()
         self._apply_stretch()
@@ -1512,9 +1768,11 @@ class MainWindow(QMainWindow):
         self._settings.setGeometry(self._glow_frame.rect())
         self._settings.open()
 
-    def _open_mullvad_settings(self) -> None:
+    def _open_mullvad_settings(self, tab: int | None = None) -> None:
         self._mullvad_settings.setGeometry(self._glow_frame.rect())
         self._mullvad_settings.open()
+        if isinstance(tab, int):
+            self._mullvad_settings._tabs.setCurrentIndex(tab)
 
     def _open_settings_tab(self, tag: str) -> None:
         tab_map = {"tor": 0, "dnscrypt": 1, "i2p": 2, "onion_server": 3}
@@ -1571,11 +1829,25 @@ class MainWindow(QMainWindow):
             "error":      _tr("ATTENTION"),
         }
         self._status_ring.set_state(state)
+        if hasattr(self, "_hero"):
+            self._hero.set_traffic_active(state == "on")
+            self._update_places()
+        if state == "on":
+            if self._uptime_since is None:
+                self._uptime_since = time.monotonic()
+            self._uptime_timer.start(1000)
+        else:
+            self._uptime_since = None
+            self._uptime_timer.stop()
+            self._chip_extra = []
+        self._update_chips()
         if hasattr(self, "_conn_tools"):
-            tools = state == "on" and self._mode == "entropy"
+            # Only for the Entropy layers' own connection: "Protected" in
+            # Entropy mode can also mean Mullvad is still on.
+            tools = state == "on" and self._mode == "entropy" and self._connected
             if tools == self._conn_tools.isHidden():
                 self._conn_tools.setVisible(tools)
-                self._refit()
+                self._refit(fresh=True)
             self._i2p_browser_btn.setVisible("i2p" in self._active_layers)
         self._status_badge.setVisible(state in ("connecting", "error"))
         # Titles arrive as English capitals ('CONNECTING...'); the catalogue
@@ -1587,6 +1859,56 @@ class MainWindow(QMainWindow):
             w.style().unpolish(w)
             w.style().polish(w)
         self._status_sub.setText(sub)
+
+    def _set_chip_extra(self, items: list[str]) -> None:
+        if items != getattr(self, "_chip_extra", None):
+            self._chip_extra = list(items)
+            self._update_chips()
+
+    def _update_chips(self) -> None:
+        """Fill the chip row under the status: uptime first, then the facts
+        the mode supplied.  Chips that do not fit are left out."""
+        texts: list[tuple[str, str]] = []
+        if self._uptime_since is not None:
+            secs = int(time.monotonic() - self._uptime_since)
+            h, m, sec = secs // 3600, secs // 60 % 60, secs % 60
+            texts.append(("time", f"{h}:{m:02d}:{sec:02d}" if h else f"{m:02d}:{sec:02d}"))
+        texts += [("fact", t) for t in getattr(self, "_chip_extra", [])]
+        row = self._chips_row
+        chips = getattr(self, "_chips", [])
+        while len(chips) < len(texts):
+            lbl = QLabel()
+            lbl.setObjectName("statusChip")
+            row.insertWidget(len(chips), lbl)
+            chips.append(lbl)
+        self._chips = chips
+        self._chips_box.setVisible(bool(texts))
+        room = self._chips_box.width() or 300
+        used = 0
+        for i, lbl in enumerate(chips):
+            if i >= len(texts):
+                lbl.hide()
+                continue
+            kind, text = texts[i]
+            if lbl.property("kind") != kind:
+                lbl.setProperty("kind", kind)
+                lbl.style().unpolish(lbl)
+                lbl.style().polish(lbl)
+                if kind == "time":
+                    # Fixed width: the digits change every second and would
+                    # push the chips beside it about.
+                    lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                    lbl.setFixedWidth(lbl.fontMetrics().horizontalAdvance("88:88:88") + 20)
+                else:
+                    lbl.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+                    lbl.setMinimumWidth(0)
+                    lbl.setMaximumWidth(16777215)
+            lbl.setText(text)
+            w = lbl.sizeHint().width() + 5
+            fits = i == 0 or used + w <= room
+            lbl.setVisible(fits)
+            if fits:
+                used += w
 
     # ── connect / disconnect ───────────────────────────────────
 
@@ -1610,7 +1932,7 @@ class MainWindow(QMainWindow):
             self._active_layers = [
                 k.replace("use_", "") for k, v in layers.items() if v
             ]
-            self._start_worker("connect", layers)
+            self._release_mullvad_then(lambda: self._start_worker("connect", layers))
 
     def _start_worker(self, action: str, layers: dict) -> None:
         self._connect_btn.setEnabled(False)
@@ -1667,8 +1989,12 @@ class MainWindow(QMainWindow):
             self._connect_btn.setChecked(True)
             self._connect_btn.setText(_tr("Disconnect"))
             self._set_glow("on")
+            self._runner_dead = False
+            self._entropy_since = time.monotonic()
+            self._uptime_since = self._entropy_since
             layers_str = _layer_label(self._active_layers)
             self._set_status("on", "PROTECTED", layers_str)
+            self._set_chip_extra([_tr("Kill switch")] if cfg().get("kill_switch") else [])
             for card in self._active_cards():
                 card.set_status("active")
             tor_on = "tor" in self._active_layers
@@ -1676,8 +2002,7 @@ class MainWindow(QMainWindow):
             self._ip_check_btn.setEnabled(tor_on)
             self._new_circuit_btn.setEnabled(tor_on)
             self._leak_test_btn.setEnabled(True)
-            self._speed_bar.set_active(True)
-            self._tray_send("connected")
+            self._tray_refresh()
             layers_label = "  ·  ".join(l.upper() for l in self._active_layers)
             self._notify(_tr("Connected"), layers_label)
             self._connect_time    = datetime.datetime.now()
@@ -1723,19 +2048,23 @@ class MainWindow(QMainWindow):
                 return
 
             self._active_layers = []
-            self._connect_btn.setChecked(False)
-            self._connect_btn.setText(_tr("Connect"))
-            self._set_glow("off")
-            self._set_status("off", "DISCONNECTED", _tr("Select layers and connect"))
+            self._entropy_since = None
             for card in (self._card_tor, self._card_dns,
                          self._card_i2p, self._card_onion):
                 card.set_status("")
+            after, self._after_disconnect = self._after_disconnect, None
+            if self._mode == "mullvad":
+                self._mullvad_shown = None
+                self._on_mullvad_status(self._mullvad.status)
+            else:
+                self._render_entropy_state()
             self._i2p_browser_btn.setEnabled(False)
             self._ip_check_btn.setEnabled(False)
             self._new_circuit_btn.setEnabled(False)
             self._leak_test_btn.setEnabled(False)
-            self._speed_bar.set_active(False)
-            self._tray_send("disconnected")
+            self._tray_refresh()
+            if after is not None:
+                after()
 
         else:
             self._connected = False
@@ -1745,6 +2074,7 @@ class MainWindow(QMainWindow):
             self._set_glow("error")
             short = info[:70] if len(info) > 70 else info
             self._set_status("error", "ERROR", short)
+            self._show_connect_problem(info)
             for card in (self._card_tor, self._card_dns,
                          self._card_i2p, self._card_onion):
                 card.set_status("error" if card.is_checked else "")
@@ -1752,7 +2082,6 @@ class MainWindow(QMainWindow):
             self._ip_check_btn.setEnabled(False)
             self._new_circuit_btn.setEnabled(False)
             self._leak_test_btn.setEnabled(False)
-            self._speed_bar.set_active(False)
             self._health_timer.stop()
             self._status_timer.stop()
             self._circuit_timer.stop()
@@ -1800,11 +2129,12 @@ class MainWindow(QMainWindow):
             self._ip_check_btn.setEnabled(False)
             self._new_circuit_btn.setEnabled(False)
             self._leak_test_btn.setEnabled(False)
-            self._speed_bar.set_active(False)
             self._status_timer.stop()
             self._circuit_timer.stop()
             self._auto_circuit_timer.stop()
-            self._tray_send("disconnected")
+            # The runner died with its firewall rules possibly still in place.
+            self._runner_dead = True
+            self._tray_send("blocked")
         else:
             self._append_log(
                 f"[!] KILL SWITCH: {service} dropped — emergency disconnect triggered.")
@@ -1938,6 +2268,7 @@ class MainWindow(QMainWindow):
         cc = info.get("exit_country", "")
         if cc and cc != self._exit_country:
             self._exit_country = cc
+            self._update_places()
             if self._connected:
                 self._append_log(f"[TOR] Exit country: {cc}")
         self._refresh_status_sub()
@@ -1990,7 +2321,6 @@ class MainWindow(QMainWindow):
         self._ip_check_btn.setEnabled(False)
         self._new_circuit_btn.setEnabled(False)
         self._leak_test_btn.setEnabled(False)
-        self._speed_bar.set_active(False)
         self._health_timer.stop()
         self._status_timer.stop()
         self._circuit_timer.stop()
@@ -2013,21 +2343,63 @@ class MainWindow(QMainWindow):
         self._leak_worker.done.connect(self._on_leak_done)
         self._leak_worker.start()
 
+    def _on_mullvad_leak_test(self) -> None:
+        if self._leak_worker and self._leak_worker.isRunning():
+            return
+        from core.mullvad_leak import MullvadLeakTester
+        st = self._mullvad.settings
+        tester = MullvadLeakTester(custom_dns=st.custom_dns, tunnel_ipv6=st.ipv6)
+        self._append_log("[LEAK TEST] Starting Mullvad tests…")
+        self._leak_worker = _LeakTestWorker(0, 0, tester.tests())
+        self._leak_worker.progress.connect(self._append_log)
+        self._leak_worker.done.connect(self._on_leak_done)
+        self._leak_worker.start()
+
+    def _start_excluded_apps(self) -> None:
+        """Mullvad mode: start the apps the user chose to run outside the tunnel.
+        Once per Entropy Shield start."""
+        if self._mode != "mullvad" or getattr(self, "_excluded_started", False):
+            return
+        self._excluded_started = True
+        from core import mullvad as _mv
+        for path in cfg().get("mullvad_autostart_apps") or []:
+            def _go(p=path):
+                return _mv.launch_excluded_desktop(p)
+            self._mullvad.run_job(
+                _go, lambda name: self._append_log(
+                    f"[MULLVAD] Started {name} outside the tunnel."),
+                lambda err, p=path: self._append_log(
+                    f"[ERR] Mullvad: could not start {os.path.basename(p)}: {err}"))
+
     def _on_leak_done(self, results: list) -> None:
-        passed = sum(1 for r in results if r.passed)
-        total  = len(results)
-        self._append_log(f"[LEAK TEST] ── Results: {passed}/{total} passed ──")
+        ok, warn, bad = leak_summary(results)
+        total = len(results)
+        self._append_log(f"[LEAK TEST] ── Results: {ok}/{total} passed"
+                         + (f", {warn} warning(s)" if warn else "") + " ──")
         for r in results:
-            icon = "✓" if r.passed else "✗"
-            self._append_log(f"[LEAK TEST]  {icon}  {r.name}: {r.message}")
+            mark = "✓" if r.passed else ("!" if getattr(r, "warning", False) else "✗")
+            self._append_log(f"[LEAK TEST]  {mark}  {r.name}: {r.message}")
             if r.detail:
                 self._append_log(f"[LEAK TEST]      {r.detail}")
-        if passed == total:
-            self._append_log("[LEAK TEST] All tests passed — no leaks detected.")
+        if bad:
+            self._append_log(f"[LEAK TEST] WARNING: {bad} test(s) failed!")
         else:
-            self._append_log(f"[LEAK TEST] WARNING: {total - passed} test(s) failed!")
+            self._append_log("[LEAK TEST] No leaks detected.")
         if self._connected:
             self._leak_test_btn.setEnabled(True)
+        if self.isVisible():
+            self._leak_card.show_results(results, self._leak_fix_for)
+        else:
+            self._notify(_tr("Leak test"),
+                         _tr("No leaks detected.") if not bad else
+                         _tr("{failed} of {total} tests failed. See Activity.",
+                             failed=bad, total=total), 5000)
+
+    def _rerun_leak_test(self) -> None:
+        if self._mode == "mullvad":
+            self._on_mullvad_leak_test()
+        elif self._connected:
+            self._on_leak_test()
 
     # ── update check ──────────────────────────────────────────
 
@@ -2151,19 +2523,46 @@ class MainWindow(QMainWindow):
     def _append_log(self, msg: str) -> None:
         ts = datetime.datetime.now().strftime("%H:%M:%S")
         self._log_entries.append((ts, msg))
-        self._log_widget.append(self._format_log(ts, msg))
-        self._log_widget.moveCursor(QTextCursor.MoveOperation.End)
+        if not self._log_errors_only.isChecked() or self._log_level(msg) in ("err", "warn"):
+            self._log_widget.append(self._format_log(ts, msg))
+            self._log_widget.moveCursor(QTextCursor.MoveOperation.End)
 
         self._log_lines += 1
         self._log_count.setText(str(self._log_lines))
         self._log_last = msg.replace("\n", " ")
+        self._log_last_level = self._log_level(msg)
         if self._log_preview.isVisible():
             self._update_log_preview()
+        self._update_log_dot()
+
+    @staticmethod
+    def _log_level(msg: str) -> str:
+        """'err', 'warn', 'ok' or 'info' for one log line."""
+        upper = msg.upper()
+        if any(k in upper for k in ("[ERR]", "ERROR", "FAILED", "✗", "[PANIC]",
+                                    "KILL SWITCH")):
+            return "err"
+        if "[!]" in upper or "WARNING" in upper:
+            return "warn"
+        if "[OK]" in upper or "✓" in msg:
+            return "ok"
+        return "info"
+
+    def _update_log_dot(self) -> None:
+        level = getattr(self, "_log_last_level", "info")
+        folded = self._log_widget.isHidden()
+        self._log_dot.setVisible(folded and bool(self._log_entries))
+        if self._log_dot.property("level") != level:
+            self._log_dot.setProperty("level", level)
+            self._log_dot.style().unpolish(self._log_dot)
+            self._log_dot.style().polish(self._log_dot)
 
     def _rerender_log(self) -> None:
-        """Re-colour every line for the current theme (after a theme change)."""
-        self._log_widget.setHtml("<br>".join(self._format_log(ts, m)
-                                             for ts, m in self._log_entries))
+        """Redraw every line: after a theme change, or the problems filter."""
+        only = self._log_errors_only.isChecked()
+        self._log_widget.setHtml("<br>".join(
+            self._format_log(ts, m) for ts, m in self._log_entries
+            if not only or self._log_level(m) in ("err", "warn")))
         self._log_widget.moveCursor(QTextCursor.MoveOperation.End)
 
     def _format_log(self, ts: str, msg: str) -> str:
@@ -2238,9 +2637,9 @@ class MainWindow(QMainWindow):
             self._tray_poll.stop()
         else:
             self._append_log(f"[>] Tray started ({self._tray_username}).")
-            up = self._connected or (self._mode == "mullvad"
-                                     and self._mullvad.status.state == "connected")
-            self._tray_send("connected" if up else "disconnected")
+            self._tray_state = None
+            self._tray_menu_sent = None
+            self._tray_refresh()
 
     def _poll_tray(self) -> None:
         if not self._tray_proc:
@@ -2256,10 +2655,15 @@ class MainWindow(QMainWindow):
                 line = self._tray_proc.stdout.readline().decode(
                     errors="replace").strip()
                 if   line == "show":       self._tray_show()
+                elif line == "toggle":     self._tray_toggle()
                 elif line == "connect":    self._tray_connect()
                 elif line == "disconnect": self._tray_disconnect()
                 elif line == "panic":      self._on_panic()
                 elif line == "quit":       self._tray_quit()
+                elif line.startswith("location:"):
+                    self._tray_location(line[9:].strip())
+                elif line.startswith("profile:"):
+                    self.apply_profile(line[8:].strip())
         except Exception:
             pass
 
@@ -2277,6 +2681,10 @@ class MainWindow(QMainWindow):
                 _os._exit(0)
 
     def _tray_send(self, cmd: str) -> None:
+        if cmd in ("connected", "disconnected", "blocked"):
+            if cmd == getattr(self, "_tray_state", None):
+                return              # status events repeat; the icon is already right
+            self._tray_state = cmd
         if self._tray_proc and self._tray_proc.poll() is None:
             try:
                 self._tray_proc.stdin.write((cmd + "\n").encode())
@@ -2286,6 +2694,9 @@ class MainWindow(QMainWindow):
 
     def _do_quit(self) -> None:
         import os as _os
+        if self._hist_open is not None:
+            history.finish()
+        remote.clear_state()
         self._tray_send("ack_quit")
         if self._tray_proc:
             try:
@@ -2303,10 +2714,17 @@ class MainWindow(QMainWindow):
         self.raise_()
         self.activateWindow()
 
+    def _tray_toggle(self) -> None:
+        """Left click on the tray icon: hide the open window, else bring it up."""
+        if self.isVisible() and not self.isMinimized():
+            self.hide()
+        else:
+            self._tray_show()
+
     def _tray_connect(self) -> None:
         if self._mode == "mullvad":
-            if not self._mullvad.status.tunnel_up and not self._mullvad.busy:
-                self._mullvad.connect_vpn()
+            if not self._mullvad.status.tunnel_up and self._worker is None:
+                self._mullvad_toggle()          # stops the Entropy layers first
             return
         if self._connected or self._worker is not None:
             return
@@ -2320,15 +2738,417 @@ class MainWindow(QMainWindow):
             self._append_log("[!] Tray connect: no layers selected.")
             return
         self._active_layers = [k.replace("use_", "") for k, v in layers.items() if v]
-        self._start_worker("connect", layers)
+        self._release_mullvad_then(lambda: self._start_worker("connect", layers))
 
     def _tray_disconnect(self) -> None:
-        if self._mode == "mullvad":
-            if self._mullvad.status.tunnel_up and not self._mullvad.busy:
-                self._mullvad.disconnect_vpn()
-            return
+        """Disconnect whatever is running, whichever mode is on screen."""
         if self._connected and self._worker is None:
             self._start_worker("disconnect", {})
+        if self._mullvad.status.tunnel_up and not self._mullvad.busy:
+            self._mullvad.disconnect_vpn()
+
+    def _tray_location(self, key: str) -> None:
+        """A favourite picked in the tray menu: Mullvad mode, that location,
+        connected (the Entropy layers are stopped first)."""
+        if not mullvad.valid_location_key(key) or self._worker is not None:
+            return
+        if self._mode != "mullvad":
+            self._finish_mode_switch("mullvad")
+        country, city, host = mullvad.location_parts(key)
+        self._append_log(f"[MULLVAD] Location set to {key} (tray).")
+
+        def connect_after(_r=None) -> None:
+            self._mullvad.reload_settings()
+            if not self._mullvad.status.tunnel_up:
+                self._mullvad_toggle()
+        self._mullvad.run_job(lambda: mullvad.set_location(country, city, host),
+                              connect_after)
+
+    # ── world map on the status card ───────────────────────────
+
+    def _update_places(self) -> None:
+        home = worldmap.home()
+        exit_ = entry = None
+        st = self._mullvad.status if hasattr(self, "_mullvad") else None
+        if self._connected:
+            cc = getattr(self, "_exit_country", "")
+            exit_ = worldmap.country_place(cc) if cc else None
+        elif st is not None and (st.tunnel_up or st.state == "connected"):
+            if st.longitude is not None and st.latitude is not None:
+                exit_ = (st.longitude, st.latitude)
+            else:
+                exit_ = worldmap.relay_place(st.hostname)
+            if st.entry_hostname:
+                entry = worldmap.relay_place(st.entry_hostname)
+        self._hero.set_places(home, exit_, entry)
+
+    # ── what changed: history, rotation, panel widget ──────────
+
+    def _protection(self) -> tuple[str, str] | None:
+        """(mode, place) of what protects the machine now, or None."""
+        st = self._mullvad.status
+        if self._connected:
+            return ("entropy", _layer_label(self._active_layers).replace("  ·  ", " · "))
+        if st.state == "connected":
+            return ("mullvad", ", ".join(x for x in (st.city, st.country) if x))
+        return None
+
+    def _after_state_change(self, overall: str) -> None:
+        prot = self._protection()
+        st = self._mullvad.status
+
+        if cfg().get("history_enabled"):
+            if prot and (self._hist_open is None or self._hist_open[0] != prot[0]):
+                history.begin(*prot)
+                self._hist_open = prot
+            elif prot and self._hist_open != prot:
+                history.update_where(prot[1])
+                self._hist_open = prot
+            elif not prot and self._hist_open is not None:
+                history.finish()
+                self._hist_open = None
+        elif self._hist_open is not None:
+            history.finish()
+            self._hist_open = None
+
+        mins = cfg().get("mullvad_rotate_minutes")
+        want = mins > 0 and st.state == "connected"
+        if want and (not self._rotate_timer.isActive()
+                     or self._rotate_timer.interval() != mins * 60_000):
+            self._rotate_timer.start(mins * 60_000)
+        elif not want and self._rotate_timer.isActive():
+            self._rotate_timer.stop()
+
+        if prot:
+            self._problem.clear("connect")
+        if st.state != "error":
+            self._problem.clear("mullvad")
+
+        state = overall
+        if self._worker is not None or st.state == "connecting":
+            state = "connecting"
+        since = None
+        mono = self._entropy_since if self._connected else self._mullvad_since
+        if prot and mono is not None:
+            since = time.time() - (time.monotonic() - mono)
+        sent = (state, self._mode, prot[1] if prot else "", int(since or 0) // 5,
+                self._current_profile())
+        if sent != self._remote_sent:
+            self._remote_sent = sent
+            self._remote_since = since
+            self._write_remote_state()
+
+    def _write_remote_state(self) -> None:
+        """Write the panel widget's state: on a change, and every 2 s while
+        protected so its traffic line moves."""
+        sent = self._remote_sent
+        if sent is None:
+            return
+        st = self._mullvad.status
+        ip = st.ip if (st.state == "connected" and not self._connected) else ""
+        down, up = getattr(self, "_rates", (0.0, 0.0)) if sent[0] == "connected" else (0, 0)
+        self._remote_written = time.monotonic()
+        remote.write_state(sent[0], self._mode, sent[2], self._remote_since, sent[4],
+                           self._widget_strings(), ip=ip, down=down, up=up)
+
+    @staticmethod
+    def _widget_strings() -> dict:
+        return {
+            "protected": _tr("Protected"), "unprotected": _tr("Not protected"),
+            "connecting": _tr("Connecting…"), "blocked": _tr("Traffic blocked"),
+            "connect": _tr("Connect"), "disconnect": _tr("Disconnect"),
+            "open": _tr("Open Entropy Shield"), "profiles": _tr("Profiles"),
+            "everyday": _tr("Everyday"), "private": _tr("Private"),
+            "maximum": _tr("Maximum"), "mullvad": _tr("Mullvad VPN"),
+            "entropy": _tr("Entropy layers"), "off": _tr("Off"),
+            "uptime": _tr("Connected for"), "traffic": _tr("Traffic"),
+            "start": _tr("Start Entropy Shield"),
+            "not_running": _tr("Entropy Shield is not running"),
+        }
+
+    def _on_traffic(self, down: float, up: float) -> None:
+        self._rates = (down, up)
+        if (self._remote_sent and self._remote_sent[0] == "connected"
+                and time.monotonic() - getattr(self, "_remote_written", 0) >= 2.0):
+            self._write_remote_state()
+
+    def _rotate_mullvad(self) -> None:
+        if self._mullvad.status.state != "connected" or self._mullvad.busy:
+            return
+        self._append_log("[MULLVAD] Picking a new server (timer)…")
+        self._mullvad.run_job(mullvad.reconnect, lambda _r: self._mullvad.refresh())
+
+    # ── profiles ───────────────────────────────────────────────
+
+    def _layers_selected(self) -> dict:
+        return {
+            "use_tor":          self._card_tor.is_checked,
+            "use_dnscrypt":     self._card_dns.is_checked,
+            "use_i2p":          self._card_i2p.is_checked,
+            "use_onion_server": self._card_onion.is_checked,
+        }
+
+    def _current_profile(self) -> str:
+        s = self._mullvad.settings
+        flags = {k: getattr(s, k, None) for k in ("multihop", "daita", "quantum", "lockdown")}
+        return profiles.matching(self._mode, self._layers_selected(), flags)
+
+    def _show_profile_menu(self) -> None:
+        menu = QMenu(self)
+        menu.setObjectName("profileMenu")
+        current = self._current_profile()
+        for p in profiles.PROFILES:
+            item = QPushButton()
+            item.setObjectName("profileItem")
+            item.setCheckable(True)
+            item.setChecked(p.key == current)
+            item.setCursor(Qt.CursorShape.PointingHandCursor)
+            lay = QVBoxLayout(item)
+            lay.setContentsMargins(12, 8, 12, 8)
+            lay.setSpacing(1)
+            head = QLabel(("✓  " if p.key == current else "") + _tr(p.title))
+            head.setObjectName("profileTitle")
+            sub = QLabel(_tr(p.summary))
+            sub.setObjectName("profileText")
+            sub.setWordWrap(True)
+            sub.setFixedWidth(250)
+            for w in (head, sub):
+                w.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+                lay.addWidget(w)
+            # A button does not size itself from a layout: give it the layout's size.
+            item.setFixedSize(276, lay.sizeHint().height())
+            act = QWidgetAction(menu)
+            act.setDefaultWidget(item)
+            item.clicked.connect(lambda _c=False, k=p.key: (menu.close(), self.apply_profile(k)))
+            menu.addAction(act)
+        btn = self._profile_btn
+        menu.exec(btn.mapToGlobal(QPoint(btn.width() - menu.sizeHint().width(), btn.height() + 6)))
+
+    def apply_profile(self, key: str) -> None:
+        p = profiles.get(key)
+        if p is None:
+            return
+        if self._worker is not None or self._mullvad.busy or self._mode_switching:
+            self._append_log("[!] Wait for the current connection step to finish.")
+            return
+        self._append_log(f"[>] Profile: {p.title}.")
+        if p.mode == "entropy":
+            for k, card in (("use_tor", self._card_tor), ("use_dnscrypt", self._card_dns),
+                            ("use_i2p", self._card_i2p), ("use_onion_server", self._card_onion)):
+                card._toggle.setChecked(bool(p.layers.get(k, False)), silent=True)
+            if self._mode != "entropy":
+                self._finish_mode_switch("entropy")
+            layers = self._layers_selected()
+            want = {k.replace("use_", "") for k, v in layers.items() if v}
+            if self._connected:
+                if set(self._active_layers) != want:
+                    self._reconnect_layers = layers
+                    self._start_worker("disconnect", {})
+            else:
+                self._on_connect_clicked()
+            return
+        if not mullvad.available():
+            self._problem.show_problem(
+                "mullvad-missing", _tr("Mullvad VPN is not installed"),
+                _tr("This profile uses Mullvad VPN. Install the Mullvad VPN app "
+                    "(the mullvad-vpn package), then try again."),
+                [(_tr("Get Mullvad VPN"), lambda: QDesktopServices.openUrl(
+                    QUrl("https://mullvad.net/download/vpn/linux")), True)])
+            return
+        if self._mode != "mullvad":
+            self._finish_mode_switch("mullvad")
+        flags = dict(p.mullvad)
+
+        def set_all() -> None:
+            for k, v in flags.items():
+                mullvad.set_flag(k, v)
+
+        def done(_r=None) -> None:
+            self._mullvad.reload_settings()
+            if not self._mullvad.status.tunnel_up:
+                self._mullvad_toggle()
+        self._mullvad.run_job(set_all, done)
+
+    # ── trusted networks ───────────────────────────────────────
+
+    def _start_network_watch(self) -> None:
+        if not networks.available() or self._net_proc is not None:
+            return
+        proc = QProcess(self)
+        proc.setProgram(networks.MONITOR_CMD[0])
+        proc.setArguments(networks.MONITOR_CMD[1:])
+        proc.setStandardErrorFile(QProcess.nullDevice())
+        proc.readyReadStandardOutput.connect(
+            lambda: (proc.readAllStandardOutput(), self._net_check_timer.start()))
+        proc.start()
+        self._net_proc = proc
+        self._net_check_timer.start()
+
+    def _check_network(self) -> None:
+        proc = QProcess(self)
+        proc.setStandardErrorFile(QProcess.nullDevice())
+
+        def done(*_a) -> None:
+            raw = bytes(proc.readAllStandardOutput()).decode(errors="replace")
+            proc.deleteLater()
+            self._on_networks(networks.parse_active(raw))
+        proc.finished.connect(done)
+        proc.start(networks.ACTIVE_CMD[0], networks.ACTIVE_CMD[1:])
+
+    def _on_networks(self, nets: list) -> None:
+        self._nets_now = nets
+        tn = cfg().get("trusted_networks")
+        verdict = networks.verdict(nets, tn.get("networks", []))
+        prev, self._net_state = self._net_state, verdict
+        if verdict == prev or not tn.get("enabled"):
+            return
+        names = ", ".join(n.name for n in nets)
+        busy = self._worker is not None or self._mullvad.busy or self._mode_switching
+        if verdict == "untrusted":
+            if busy or self._protection() or self._mullvad.status.tunnel_up:
+                return
+            action = tn.get("action", "mullvad")
+            if action == "mullvad" and not mullvad.available():
+                action = "entropy"
+            self._append_log(f"[>] Untrusted network ({names}): connecting "
+                             f"{'Mullvad' if action == 'mullvad' else 'the Entropy layers'}…")
+            self._notify(_tr("Untrusted network"),
+                         _tr("{network}: connecting to protect you.", network=names))
+            if action == "mullvad":
+                if self._mode != "mullvad":
+                    self._finish_mode_switch("mullvad")
+                self._mullvad_toggle()
+            else:
+                if self._mode != "entropy":
+                    self._finish_mode_switch("entropy")
+                self._on_connect_clicked()
+        elif verdict == "trusted" and tn.get("disconnect_on_trusted") and not busy:
+            if self._protection() or self._mullvad.status.tunnel_up:
+                self._append_log(f"[>] Trusted network ({names}): disconnecting.")
+                self._notify(_tr("Trusted network"),
+                             _tr("{network}: protection turned off.", network=names))
+                self._tray_disconnect()
+
+    # ── leak test fixes ────────────────────────────────────────
+
+    @staticmethod
+    def _launch(argv: list[str]) -> None:
+        try:
+            subprocess.Popen(argv, start_new_session=True, close_fds=True,
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL)
+        except OSError:
+            pass
+
+    def _reconnect_entropy(self) -> None:
+        if self._connected and self._worker is None:
+            self._reconnect_layers = self._layers_selected()
+            self._start_worker("disconnect", {})
+
+    def _leak_fix_for(self, r):
+        name = r.name
+        if name == "Timezone":
+            if shutil.which("mullvad-browser"):
+                return (_tr("Open Mullvad Browser"), lambda: self._launch(["mullvad-browser"]))
+            return (_tr("Open Tor Browser"), self._on_open_tor_browser)
+        if name == "Hostname":
+            if shutil.which("maze-cloak"):
+                return (_tr("Open Maze Cloak"), lambda: self._launch(["maze-cloak"]))
+            return None
+        if self._mode == "mullvad":
+            if name == "DNS Leak":
+                return (_tr("Open DNS settings"), lambda: self._open_mullvad_settings(1))
+            return (_tr("Reconnect"), lambda: self._mullvad.run_job(mullvad.reconnect))
+        return (_tr("Reconnect"), self._reconnect_entropy)
+
+    # ── problems, in plain words ───────────────────────────────
+
+    def _show_connect_problem(self, info: str) -> None:
+        low = info.lower()
+        if "group" in low or "permission" in low:
+            text = _tr("Your account is not in the entropy-shield group yet. Log out "
+                       "and back in once, then try again.")
+        elif "daemon" in low or "socket" in low or "not running" in low:
+            text = _tr("The Entropy Shield service is not running. Start it with: "
+                       "sudo systemctl enable --now entropy-shield")
+        elif "tor" in low and ("timeout" in low or "timed out" in low or "bootstrap" in low):
+            text = _tr("Tor could not reach its network. A firewall or censorship may "
+                       "be blocking it: turn on bridges in Settings → Tor.")
+        else:
+            text = info[:220]
+        self._problem.show_problem(
+            "connect", _tr("Could not connect"), text,
+            [(_tr("Try again"), self._retry_connect, True),
+             (_tr("Settings"), self._open_settings, False),
+             (_tr("Show details"), self._show_log_open, False)])
+
+    def _retry_connect(self) -> None:
+        if not self._connected and self._worker is None:
+            self._on_connect_clicked()
+
+    def _show_log_open(self) -> None:
+        if self._log_widget.isHidden():
+            self._toggle_log()
+
+    # ── first-run guide ────────────────────────────────────────
+
+    def _open_onboarding(self) -> None:
+        self._onboarding._mode = self._mode
+        self._onboarding.setGeometry(self._glow_frame.rect())
+        self._onboarding.open()
+
+    def _on_onboarding_done(self, mode: str, layers: dict, connect: bool) -> None:
+        cfg().set("onboarded", True)
+        cfg().save()
+        if mode == "entropy":
+            for k, card in (("use_tor", self._card_tor), ("use_dnscrypt", self._card_dns),
+                            ("use_i2p", self._card_i2p)):
+                card._toggle.setChecked(bool(layers.get(k)), silent=True)
+        if mode != self._mode and self._worker is None and not self._mullvad.busy:
+            self._finish_mode_switch(mode)
+        if connect:
+            QTimer.singleShot(200, self._tray_connect)
+
+    # ── commands from outside (panel widget, command line) ─────
+
+    def run_remote_command(self, cmd: str) -> None:
+        if cmd == "show":
+            self._tray_show()
+        elif cmd == "hide":
+            self.hide()
+        elif cmd == "toggle":
+            if self._protection() or self._mullvad.status.tunnel_up:
+                self._tray_disconnect()
+            else:
+                self._tray_connect()
+        elif cmd == "connect":
+            self._tray_connect()
+        elif cmd == "disconnect":
+            self._tray_disconnect()
+        elif cmd.startswith("profile:"):
+            self.apply_profile(cmd[8:])
+        elif cmd.startswith("location:"):
+            self._tray_location(cmd[9:])
+
+    def _tray_update_menu(self) -> None:
+        """Tray menu: where Mullvad is connected, and the starred locations."""
+        st = self._mullvad.status
+        where = ", ".join(x for x in (st.city, st.country) if x)
+        if st.state == "connected":
+            line = _tr("Mullvad · {location}", location=where or "?")
+        elif self._connected:
+            line = _layer_label(self._active_layers)
+        else:
+            line = ""
+        favs = [k for k in (cfg().get("mullvad_favorites") or [])
+                if mullvad.valid_location_key(k)] if mullvad.available() else []
+        items = [[k, self._mullvad.describe(k) or k] for k in favs[:12]]
+        payload = (line, json.dumps(items, ensure_ascii=False))
+        if payload == getattr(self, "_tray_menu_sent", None):
+            return
+        self._tray_menu_sent = payload
+        self._tray_send("where:" + line.replace("\n", " "))
+        self._tray_send("locations:" + payload[1])
 
     def _tray_quit(self) -> None:
         self._quitting = True
@@ -2357,6 +3177,12 @@ class MainWindow(QMainWindow):
             self._settings.setGeometry(self._glow_frame.rect())
         if hasattr(self, "_mullvad_settings"):
             self._mullvad_settings.setGeometry(self._glow_frame.rect())
+        if hasattr(self, "_leak_card"):
+            self._leak_card.setGeometry(self._glow_frame.rect())
+        if hasattr(self, "_onboarding"):
+            self._onboarding.setGeometry(self._glow_frame.rect())
+        if hasattr(self, "_problem"):
+            self._problem.reposition()
 
 
 def maze_linux_tag(text: str):

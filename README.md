@@ -94,6 +94,14 @@ when protected, red when not). Icons: [Lucide](https://lucide.dev) (ISC) and
 | **IPv6 leak protection** | Full `ip6` table blocks all IPv6 under Tor; DNSCrypt redirects IPv6 DNS |
 | **Tor hidden service** | Publish any local directory as a `.onion` address |
 | **Mullvad mode** | Drive the Mullvad VPN app (account, location, lockdown) from Entropy Shield instead of the Tor layers |
+| **Profiles** | Everyday, Private and Maximum: one click sets the mode and its settings (window, tray menu or panel widget) |
+| **Trusted networks** | Connect by itself on any network you have not marked as trusted; optionally disconnect on trusted ones |
+| **New IP on a timer** | Mullvad picks a new server in the same location every 15 minutes to 24 hours |
+| **Connection history** | When and where you were connected, kept only on this computer (0600), one click to clear |
+| **Leak test fixes** | Every failed or warned check offers a fix: reconnect, open DNS settings, open a browser that reports UTC |
+| **Status map** | The status card draws your route on a dotted world map, with a live traffic wave |
+| **KDE panel widget** | Five panel styles (pill, minimal, ring, stats, graph) chosen under Configure → Appearance; its popup gives status, uptime, live traffic, connect and profiles |
+| **Welcome guide** | First start walks through choosing a mode, layers or the Mullvad login |
 | **Run any app through Tor** | One app at a time, in a network namespace whose only way out is Tor — fail-closed, no root, works without connecting |
 | **Isolated privacy browsers** | A fresh browser that can only reach the internet through Tor; I2P browser pre-configured for I2P |
 | **Auto circuit renewal** | Tor identity rotates on a configurable timer with desktop notification |
@@ -343,7 +351,19 @@ entropy-shield
 3. Enable the **ONION SERVER** card (Tor activates automatically)
 4. Click **CONNECT** — your `.onion` address appears in the activity log
 
-**System tray:** Closing the window minimises to tray. The tray icon gives quick access to Show/Hide, Connect/Disconnect, and Quit.
+**Profiles:** the layers button next to the mode switch, the tray menu and the panel widget all offer Everyday (Mullvad, single hop, lockdown off), Private (Tor + DNSCrypt) and Maximum (Mullvad with multihop, DAITA, quantum-resistant tunnel and lockdown).
+
+**Automation (Settings → Automation):** trusted networks, a new Mullvad IP address on a timer, connection history and the welcome guide. Networks are told apart by their NetworkManager profile, so this needs NetworkManager.
+
+**Panel widget:** right-click the Plasma panel → *Add Widgets…* → **Entropy Shield**. It reads the state the running app writes to `$XDG_RUNTIME_DIR/entropy-shield/state.json` and sends its commands through the app itself:
+
+```bash
+entropy-shield --toggle            # connect or disconnect
+entropy-shield --profile maximum   # everyday | private | maximum
+entropy-shield --status            # JSON: state, mode, location, since
+```
+
+**System tray:** Closing the window minimises to tray. A left click on the tray icon shows or hides the window; the right-click menu shows what is connected and gives Connect/Disconnect, starred Mullvad locations and Quit.
 
 ---
 
@@ -417,10 +437,32 @@ CLI, so they stay in step with Mullvad's app. The WireGuard tunnel, its
 firewall and DNS are Mullvad's own; Entropy Shield ships no part of Mullvad.
 
 The two modes never run together, because both change the firewall and DNS.
-Switching back to the Entropy layers disconnects Mullvad and turns off its
-lockdown and auto-connect first; if Mullvad still holds the network, the switch
-stops. The privileged daemon also refuses to start the layers while Mullvad is
-connected or locked down.
+Switching modes only changes what the window shows: whatever is connected
+stays connected, and the status card says so. Pressing **Connect** in the
+other mode takes the running side down first. Connecting the Entropy layers
+disconnects Mullvad and turns off its lockdown and auto-connect; connecting
+Mullvad stops the Entropy layers. Mullvad's lockdown and auto-connect come
+back when you connect Mullvad again. The privileged daemon also refuses to
+start the layers while Mullvad is connected or locked down.
+
+What Mullvad mode adds on top of Mullvad's own app:
+
+- **Live state:** follows `mullvad status listen`, so a drop shows at once.
+- **Leak test:** exit IP, DNS, IPv6 and the UDP route, checked against
+  Mullvad's own am.i.mullvad.net service, plus timezone and hostname. The
+  results open in a card; a local timezone is a warning (websites can read
+  it), not a leak.
+- **Favorites and latency:** right-click a location to star it; opening a
+  country pings its servers, with a green, amber or red dot by speed. Starred
+  locations are also in the tray menu, one click away.
+- **Tor over Mullvad:** Tor Browser, a Tor terminal and "Run an app" work in
+  Mullvad mode too; their Tor connects through the tunnel (VPN, then Tor).
+- **Apps outside the tunnel at start:** chosen apps start through
+  `mullvad-exclude` whenever Entropy Shield opens in Mullvad mode.
+- **Notifications and tray state:** a desktop notification when the tunnel
+  comes up, drops or fails. The tray icon's lenses turn green while connected
+  and red while a kill switch blocks all traffic; the plain logo means not
+  connected. Notifications can be turned off in Settings → General.
 
 Mullvad mode needs the Mullvad VPN app (`mullvad-vpn` or `mullvad-vpn-bin`
 from the AUR) and its service: `sudo systemctl enable --now mullvad-daemon`.
@@ -501,6 +543,7 @@ entropy-shield/
 │   ├── autostart.py         # XDG autostart entry management
 │   ├── panic.py             # Emergency user-space disconnect
 │   ├── mullvad.py           # Mullvad mode: validated calls to the `mullvad` CLI
+│   ├── mullvad_leak.py      # Mullvad-mode leak tests (am.i.mullvad.net)
 │   ├── daemon.py            # Root systemd daemon — serves validated commands over a Unix socket
 │   ├── daemon_client.py     # GUI-side thin client for the daemon socket
 │   └── tray_helper.py       # System tray subprocess (runs as real user)
@@ -510,7 +553,8 @@ entropy-shield/
 │   ├── mullvad_panel.py     # Mullvad mode: account and location list
 │   ├── mullvad_settings.py  # Every Mullvad setting (slide-in card)
 │   ├── themes.py            # OLED palette + QSS generation
-│   └── widgets.py           # ServiceCard, StatusRing, Spinner, ToggleSwitch, NetSpeedBar
+│   ├── leak_card.py         # Leak test results card
+│   └── widgets.py           # ServiceCard, DustEmblem (animated status), Spinner, ToggleSwitch, NetSpeedBar
 └── logos/                   # Application icons
 ```
 

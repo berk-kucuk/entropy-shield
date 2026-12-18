@@ -17,6 +17,8 @@ from gui import icons
 from gui import i18n
 from gui.i18n import _ as _tr
 from core.config import cfg
+from core import history, networks
+from gui.search import SettingsSearch
 from core.daemon_client import DaemonClient, DaemonError
 import core.autostart as autostart
 
@@ -69,6 +71,7 @@ _MARGIN = 14   # equal margin on all four sides of the settings card
 
 class SettingsPanel(QWidget):
     saved  = pyqtSignal()
+    guide_requested = pyqtSignal()
     closed = pyqtSignal()
 
     def __init__(self, parent: QWidget):
@@ -149,8 +152,12 @@ class SettingsPanel(QWidget):
         close.setCursor(Qt.CursorShape.PointingHandCursor)
         self._close_x = close
         close.clicked.connect(self.close_panel)
+        self._search = SettingsSearch(None)
+        self._search.setFixedWidth(190)
         lay.addWidget(title)
         lay.addStretch()
+        lay.addWidget(self._search)
+        lay.addSpacing(6)
         lay.addWidget(close)
         return w
 
@@ -161,7 +168,9 @@ class SettingsPanel(QWidget):
         self._tabs.addTab(self._scrollable(self._tab_i2p()),          "I2P")
         self._tabs.addTab(self._scrollable(self._tab_onion_server()), _tr("Onion"))
         self._tabs.addTab(self._scrollable(self._tab_routing()),      _tr("Routing"))
+        self._tabs.addTab(self._scrollable(self._tab_automation()),   _tr("Automation"))
         self._tabs.addTab(self._scrollable(self._tab_general()),      _tr("General"))
+        self._search.attach(self._tabs)
         return self._tabs
 
     def _build_footer(self) -> QWidget:
@@ -501,6 +510,207 @@ class SettingsPanel(QWidget):
         if path:
             self._onion_serve_dir.setText(path)
 
+    # ── automation ────────────────────────────────────────────
+
+    _ROTATE = (0, 15, 30, 60, 120, 360, 1440)
+
+    def _tab_automation(self) -> QWidget:
+        w = QWidget()
+        lay = QVBoxLayout(w)
+        lay.setContentsMargins(20, 16, 20, 16)
+        lay.setSpacing(14)
+
+        lay.addWidget(self._section(_tr("TRUSTED NETWORKS")))
+        lay.addWidget(self._hint(_tr(
+            "On a network you have not marked as trusted (a café's Wi-Fi, say), "
+            "Entropy Shield connects by itself. Networks are told apart by "
+            "their NetworkManager profile.")))
+        self._trust_toggle = ToggleSwitch(checked=False)
+        lay.addLayout(self._row(_tr("Protect on untrusted networks"), self._trust_toggle))
+        self._trust_action = QComboBox()
+        self._trust_action.addItem(_tr("Mullvad VPN"), "mullvad")
+        self._trust_action.addItem(_tr("Entropy layers"), "entropy")
+        self._trust_action.setFixedWidth(170)
+        lay.addLayout(self._row(_tr("Connect with"), self._trust_action))
+        self._trust_off = ToggleSwitch(checked=False)
+        lay.addLayout(self._row(_tr("Disconnect on trusted networks"), self._trust_off))
+
+        self._here = QLabel()
+        self._here.setObjectName("settingValue")
+        self._here.setWordWrap(True)
+        trust_here = QPushButton(_tr("Trust this network"))
+        trust_here.setObjectName("fixBtn")
+        trust_here.setCursor(Qt.CursorShape.PointingHandCursor)
+        trust_here.clicked.connect(self._trust_current)
+        self._trust_here_btn = trust_here
+        here = QHBoxLayout()
+        here.setSpacing(10)
+        lbl = QLabel(_tr("Now on"))
+        lbl.setObjectName("settingLabel")
+        here.addWidget(lbl)
+        here.addWidget(self._here, 1)
+        here.addWidget(trust_here)
+        lay.addLayout(here)
+        self._trusted_box = QVBoxLayout()
+        self._trusted_box.setSpacing(6)
+        lay.addLayout(self._trusted_box)
+
+        lay.addSpacing(8)
+        lay.addWidget(self._section(_tr("NEW IP ADDRESS ON A TIMER")))
+        self._rotate_combo = QComboBox()
+        for m in self._ROTATE:
+            if m == 0:
+                self._rotate_combo.addItem(_tr("Never"), 0)
+            elif m < 60:
+                self._rotate_combo.addItem(_tr("Every {n} minutes", n=m), m)
+            elif m == 60:
+                self._rotate_combo.addItem(_tr("Every hour"), m)
+            else:
+                self._rotate_combo.addItem(_tr("Every {n} hours", n=m // 60), m)
+        self._rotate_combo.setFixedWidth(170)
+        lay.addLayout(self._row(_tr("Change Mullvad server"), self._rotate_combo))
+        lay.addWidget(self._hint(_tr(
+            "Mullvad picks another server in the same location, so websites see "
+            "a new IP address. For Tor, use Circuit Renewal in General.")))
+
+        lay.addSpacing(8)
+        lay.addWidget(self._section(_tr("CONNECTION HISTORY")))
+        self._history_toggle = ToggleSwitch(checked=True)
+        lay.addLayout(self._row(_tr("Keep connection history"), self._history_toggle))
+        lay.addWidget(self._hint(_tr(
+            "Only when and where you were connected, kept on this computer. "
+            "Nothing about what you did online.")))
+        self._history_sum = QLabel()
+        self._history_sum.setObjectName("settingValue")
+        lay.addWidget(self._history_sum)
+        self._history_box = QVBoxLayout()
+        self._history_box.setSpacing(4)
+        lay.addLayout(self._history_box)
+        clear = QPushButton(_tr("Clear history"))
+        clear.setObjectName("fixBtn")
+        clear.setCursor(Qt.CursorShape.PointingHandCursor)
+        clear.clicked.connect(self._clear_history)
+        lay.addWidget(clear, alignment=Qt.AlignmentFlag.AlignLeft)
+
+        lay.addSpacing(8)
+        lay.addWidget(self._section(_tr("WELCOME GUIDE")))
+        guide = QPushButton(_tr("Show the welcome guide again"))
+        guide.setObjectName("fixBtn")
+        guide.setCursor(Qt.CursorShape.PointingHandCursor)
+        guide.clicked.connect(lambda: (self.close_panel(), self.guide_requested.emit()))
+        lay.addWidget(guide, alignment=Qt.AlignmentFlag.AlignLeft)
+        lay.addStretch()
+        self._trusted: list[dict] = []
+        self._active_nets: list = []
+        return w
+
+    def _render_trusted(self) -> None:
+        while self._trusted_box.count():
+            item = self._trusted_box.takeAt(0)
+            if item.widget():
+                item.widget().deleteLater()
+        if not self._trusted:
+            self._trusted_box.addWidget(self._hint(_tr("No trusted networks yet.")))
+            return
+        for net in self._trusted:
+            row = QFrame()
+            row.setObjectName("ruleRow")
+            h = QHBoxLayout(row)
+            h.setContentsMargins(12, 6, 8, 6)
+            h.setSpacing(10)
+            ic = QLabel()
+            ic.setPixmap(icons.icon("wifi", theme()["text_muted"]).pixmap(icons.qsize(14)))
+            h.addWidget(ic)
+            name = QLabel(net.get("name") or net["uuid"][:8])
+            name.setObjectName("ruleName")
+            h.addWidget(name, 1)
+            rm = QPushButton()
+            rm.setObjectName("iconBtn")
+            rm.setIcon(icons.icon("x", theme()["text_muted"]))
+            rm.setIconSize(icons.qsize(14))
+            rm.setToolTip(_tr("Stop trusting this network"))
+            rm.setCursor(Qt.CursorShape.PointingHandCursor)
+            rm.clicked.connect(lambda _=False, u=net["uuid"]: self._untrust(u))
+            h.addWidget(rm)
+            self._trusted_box.addWidget(row)
+
+    def _refresh_here(self) -> None:
+        self._active_nets = networks.active()
+        if not self._active_nets:
+            self._here.setText(_tr("No network"))
+            self._trust_here_btn.setEnabled(False)
+            return
+        known = {t["uuid"] for t in self._trusted}
+        self._here.setText(", ".join(n.name for n in self._active_nets))
+        self._trust_here_btn.setEnabled(any(n.uuid not in known for n in self._active_nets))
+
+    def _trust_current(self) -> None:
+        known = {t["uuid"] for t in self._trusted}
+        for n in self._active_nets:
+            if n.uuid not in known:
+                self._trusted.append({"uuid": n.uuid, "name": n.name})
+        self._render_trusted()
+        self._refresh_here()
+
+    def _untrust(self, uuid: str) -> None:
+        self._trusted = [t for t in self._trusted if t["uuid"] != uuid]
+        self._render_trusted()
+        self._refresh_here()
+
+    @staticmethod
+    def _duration(secs: int) -> str:
+        h, m = secs // 3600, secs // 60 % 60
+        if h:
+            return _tr("{h} h {m} min", h=h, m=m)
+        return _tr("{m} min", m=max(1, m) if secs else 0)
+
+    def _render_history(self) -> None:
+        import datetime
+        while self._history_box.count():
+            item = self._history_box.takeAt(0)
+            if item.widget():
+                item.widget().deleteLater()
+        sessions = history.load()
+        now = datetime.datetime.now()
+        midnight = now.replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+        week = midnight - 6 * 86400
+        self._history_sum.setText(_tr(
+            "Protected today: {today}  ·  last 7 days: {week}",
+            today=self._duration(history.total_seconds(sessions, midnight)),
+            week=self._duration(history.total_seconds(sessions, week))))
+        if not sessions:
+            self._history_box.addWidget(self._hint(_tr("No connections recorded yet.")))
+            return
+        for s in reversed(sessions[-25:]):
+            row = QFrame()
+            row.setObjectName("historyRow")
+            h = QHBoxLayout(row)
+            h.setContentsMargins(10, 5, 10, 5)
+            h.setSpacing(10)
+            when = datetime.datetime.fromtimestamp(s.start)
+            day = when.strftime("%d.%m  %H:%M")
+            t = QLabel(day)
+            t.setObjectName("historyWhen")
+            t.setFixedWidth(92)
+            mode = _tr("Mullvad") if s.mode == "mullvad" else _tr("Entropy")
+            where = QLabel(f"{mode}  ·  {s.where}" if s.where else mode)
+            where.setObjectName("historyWhere")
+            dur = QLabel(_tr("now") if not s.end else self._duration(s.seconds))
+            dur.setObjectName("historyDur")
+            h.addWidget(t)
+            h.addWidget(where, 1)
+            h.addWidget(dur)
+            self._history_box.addWidget(row)
+
+    def _clear_history(self) -> None:
+        box = QMessageBox(self)
+        box.setWindowTitle(_tr("Clear history"))
+        box.setText(_tr("Delete the whole connection history? This cannot be undone."))
+        box.setStandardButtons(QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
+        if box.exec() == QMessageBox.StandardButton.Yes:
+            history.clear()
+            self._render_history()
+
     def _tab_general(self) -> QWidget:
         w = QWidget()
         lay = QVBoxLayout(w)
@@ -514,6 +724,7 @@ class SettingsPanel(QWidget):
         self._reconnect_delay       = self._spinbox(lo=5, hi=120)
         self._reconnect_delay.setFixedWidth(80)
         self._update_check_toggle   = ToggleSwitch(checked=True)
+        self._notify_toggle         = ToggleSwitch(checked=True)
         self._circuit_renewal_spin  = self._spinbox(lo=0, hi=120)
         self._circuit_renewal_spin.setFixedWidth(80)
         self._circuit_renewal_spin.setToolTip(_tr("0 = disabled. Tor renews identity every N minutes."))
@@ -563,6 +774,7 @@ class SettingsPanel(QWidget):
         lay.addLayout(self._row(_tr("Auto-Reconnect"),   self._auto_reconnect_toggle))
         lay.addLayout(self._row(_tr("Reconnect Delay"),  self._reconnect_delay))
         lay.addLayout(self._row(_tr("Update Check"),        self._update_check_toggle))
+        lay.addLayout(self._row(_tr("Notifications"),       self._notify_toggle))
         lay.addLayout(self._row(_tr("Circuit Renewal (min)"), self._circuit_renewal_spin))
         lay.addSpacing(8)
         lay.addWidget(self._section(_tr("PRIVACY")))
@@ -642,10 +854,27 @@ class SettingsPanel(QWidget):
         self._auto_reconnect_toggle.setChecked(ar.get("enabled", True), silent=True)
         self._reconnect_delay.setValue(ar.get("delay_seconds", 15))
         self._update_check_toggle.setChecked(cfg().get("update_check"),   silent=True)
+        self._notify_toggle.setChecked(cfg().get("notifications"),        silent=True)
         self._circuit_renewal_spin.setValue(cfg().get("circuit_renewal_minutes"))
         self._mac_toggle.setChecked(cfg().get("mac_randomize"),           silent=True)
         self._doh_block_toggle.setChecked(cfg().get("doh_block"),         silent=True)
         self._refresh_auth_btn()
+        tn = cfg().get("trusted_networks")
+        self._trust_toggle.setChecked(tn.get("enabled", False), silent=True)
+        self._trust_action.setCurrentIndex(max(0, self._trust_action.findData(tn.get("action"))))
+        self._trust_off.setChecked(tn.get("disconnect_on_trusted", False), silent=True)
+        self._trusted = [dict(t) for t in tn.get("networks", [])]
+        self._render_trusted()
+        self._refresh_here()
+        rot = cfg().get("mullvad_rotate_minutes")
+        idx = self._rotate_combo.findData(rot)
+        if idx < 0:
+            self._rotate_combo.addItem(_tr("Every {n} minutes", n=rot), rot)
+            idx = self._rotate_combo.count() - 1
+        self._rotate_combo.setCurrentIndex(idx)
+        self._history_toggle.setChecked(cfg().get("history_enabled"), silent=True)
+        self._render_history()
+        self._search.reset()
 
     def _validate_ports(self) -> str | None:
         """Return an error string if any ports conflict, else None."""
@@ -724,9 +953,16 @@ class SettingsPanel(QWidget):
         cfg().set("auto_reconnect", "enabled",        self._auto_reconnect_toggle.isChecked())
         cfg().set("auto_reconnect", "delay_seconds",  self._reconnect_delay.value())
         cfg().set("update_check",            self._update_check_toggle.isChecked())
+        cfg().set("notifications",           self._notify_toggle.isChecked())
         cfg().set("circuit_renewal_minutes", self._circuit_renewal_spin.value())
         cfg().set("mac_randomize",           self._mac_toggle.isChecked())
         cfg().set("doh_block",     self._doh_block_toggle.isChecked())
+        cfg().set("trusted_networks", "enabled", self._trust_toggle.isChecked())
+        cfg().set("trusted_networks", "action", self._trust_action.currentData())
+        cfg().set("trusted_networks", "disconnect_on_trusted", self._trust_off.isChecked())
+        cfg().set("trusted_networks", "networks", [dict(t) for t in self._trusted])
+        cfg().set("mullvad_rotate_minutes", int(self._rotate_combo.currentData() or 0))
+        cfg().set("history_enabled", self._history_toggle.isChecked())
         cfg().save()
 
         # Apply autostart change immediately

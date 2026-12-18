@@ -14,6 +14,7 @@ class TestResult:
     passed:  bool
     message: str
     detail:  str = ""
+    warning: bool = False    # not a leak, a fingerprinting hint: not counted as a failure
 
 
 class LeakTester:
@@ -181,12 +182,14 @@ class LeakTester:
                 hours = offset_sec // 3600
                 return TestResult("Timezone", False,
                                   f"System timezone offset: UTC{hours:+d}",
-                                  "Non-UTC timezone can fingerprint your location")
+                                  "Websites can read the timezone. Tor Browser and "
+                                  "Mullvad Browser report UTC; other browsers report "
+                                  "this one.", warning=True)
             if tz.upper() in ("UTC", "UTC0", "GMT", "GMT0", "Etc/UTC"):
                 return TestResult("Timezone", True, "TZ=UTC  ✓")
             return TestResult("Timezone", False,
                               f"TZ={tz}",
-                              "Consider setting TZ=UTC while connected")
+                              "Consider setting TZ=UTC while connected", warning=True)
         except Exception as e:
             return TestResult("Timezone", False, f"Error: {e}")
 
