@@ -1978,6 +1978,7 @@ class MainWindow(QMainWindow):
                 self._runner_proc = None
 
         if w is not None:
+            w.wait()        # finished_ is sent from inside run(): let it return
             w.deleteLater()
 
         if self._quitting:
@@ -2407,6 +2408,8 @@ class MainWindow(QMainWindow):
         if not cfg().get("update_check"):
             return
         if not (self._connected and "tor" in self._active_layers):
+            return
+        if self._update_worker and self._update_worker.isRunning():
             return
         self._update_worker = _UpdateCheckWorker(cfg_port("tor", "socks_port"))
         self._update_worker.result.connect(self._on_update_result)

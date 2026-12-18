@@ -172,6 +172,11 @@ class JobRunner:
         self._busy_cb(True)
 
         def _finish(ok: bool, err: str, result) -> None:
+            # `done` is emitted from inside run(): the thread is still alive
+            # for a moment after.  Dropping the last reference (or deleting it)
+            # before it has returned destroys a running QThread, and Qt aborts
+            # the whole app.  Wait for it to end first; it is only returning.
+            job.wait()
             self._jobs.discard(job)
             job.deleteLater()
             self._busy_cb(bool(self._jobs))
