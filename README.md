@@ -70,10 +70,10 @@ when protected, red when not). Icons: [Lucide](https://lucide.dev) (ISC) and
 [Simple Icons](https://simpleicons.org) (CC0) for the Tor logo — see
 `gui/icons/`. Tor and the onion logo are trademarks of The Tor Project.
 
-### OLED — Pure black, frosted glass
+### The two modes, connected
 
 <div align="center">
-<img src="screenshots/oled.png" alt="Entropy Shield OLED Theme - Tor Privacy GUI Linux" width="520" />
+<img src="screenshots/modes.png" alt="Entropy Shield connected: the Entropy layers (Tor, DNSCrypt, I2P) on the left, Mullvad VPN mode with its location list on the right" width="900" />
 </div>
 
 <br/>
