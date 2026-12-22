@@ -15,7 +15,7 @@ import re
 import time
 from pathlib import Path
 
-COMMANDS = ("toggle", "connect", "disconnect", "show", "hide")
+COMMANDS = ("toggle", "connect", "disconnect", "reconnect", "show", "hide")
 _PROFILE = re.compile(r"^profile:[a-z]{1,16}$")
 _LOCATION = re.compile(r"^location:[a-z0-9 -]{1,40}$")
 
@@ -52,7 +52,8 @@ def valid_command(line: str) -> bool:
 
 def write_state(state: str, mode: str, where: str = "", since: float | None = None,
                 profile: str = "", strings: dict | None = None, ip: str = "",
-                down: float = 0.0, up: float = 0.0) -> None:
+                down: float = 0.0, up: float = 0.0,
+                locations: list[dict] | None = None) -> None:
     d = _ensure_dir()
     if d is None:
         return
@@ -68,6 +69,8 @@ def write_state(state: str, mode: str, where: str = "", since: float | None = No
         "down": max(0, int(down)),
         "up": max(0, int(up)),
         "updated": int(time.time()),
+        # Mullvad locations to switch to: {key, name, ms, current}.
+        "locations": locations or [],
         # The panel widget shows these, so it speaks the window's language.
         "strings": {str(k)[:32]: str(v)[:80] for k, v in (strings or {}).items()},
     }

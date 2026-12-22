@@ -10,6 +10,7 @@ Item {
     property bool showUptime: true
     property bool showGraph: true
     property color textColor: "#f5f5f5"
+    property color ok: "#22c55e"
 
     readonly property bool on: m.conn === "connected"
     implicitWidth: vertical ? 22 : row.width + 8
@@ -19,7 +20,7 @@ Item {
         id: row
         anchors.centerIn: parent
         spacing: 6
-        StatusDot { anchors.verticalCenter: parent.verticalCenter; size: 7; state_: s.m.conn }
+        StatusDot { anchors.verticalCenter: parent.verticalCenter; size: 7; state_: s.m.conn; ok: s.ok }
         Text {
             visible: !s.vertical
             anchors.verticalCenter: parent.verticalCenter

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import os
+
 # ─────────────────────────────────────────────────────────────────────────────
 #  Monochrome glass themes.
 #
@@ -94,6 +96,10 @@ def px(c: dict, n: float) -> str:
 
 # ── QSS builder ───────────────────────────────────────────────────────────────
 
+# Stylesheets cannot tint an icon, so this one is stored in its colour.
+_ARROW = os.path.join(os.path.dirname(os.path.abspath(__file__)), "icons", "combo-arrow.svg")
+
+
 def build_qss(c: dict) -> str:
     dark   = c["dark"]
     r      = c["radius"]
@@ -167,31 +173,14 @@ QLabel#statusTitle[state="off"]        {{ color: {c['text']}; }}
 QLabel#statusTitle[state="error"]      {{ color: {_hex(c['status_bad'])}; }}
 QLabel#statusTitle[state="connecting"] {{ color: {c['text_muted']}; }}
 QLabel#statusSub {{ font-size: {px(c, 13)}; color: {c['text_muted']}; }}
-QLabel#statusBadge {{
-    font-size: {px(c, 10)}; font-weight: 700; letter-spacing: 1px;
-    color: {c['text_muted']}; background: {ghost};
-    border: 1px solid {border}; border-radius: {rp}px; padding: 3px 9px;
+QPushButton#statusIp {{
+    background: transparent; border: none; padding: 0; min-height: 0;
+    font-family: monospace; font-size: {px(c, 12)}; color: {c['text_muted']};
 }}
-QLabel#statusBadge[state="on"] {{
-    color: {_hex(acc)}; background: transparent; border-color: {rgba(acc, 70)};
-}}
-QLabel#statusBadge[state="connecting"] {{
-    color: {_hex(c['amber_rgb'])}; background: transparent;
-    border-color: {rgba(c['amber_rgb'], 90)};
-}}
-QLabel#statusBadge[state="error"] {{
-    color: {_hex(red)}; background: transparent; border-color: {rgba(red, 70)};
-}}
-
-QLabel#statusChip {{
-    font-size: {px(c, 11)}; font-weight: 600; color: {c['text_muted']};
-    background: {ghost}; border: 1px solid {border};
-    border-radius: 9px; padding: 1px 8px;
-}}
-QLabel#statusChip[kind="time"] {{
-    color: {_hex(c['status_ok'])}; border-color: {rgba(c['status_ok'], 60)};
-    background: {rgba(c['status_ok'], 14)};
-}}
+QPushButton#statusIp:hover {{ color: {c['text']}; }}
+QLabel#statusFacts {{ font-size: {px(c, 11)}; color: {c['text_dim']}; }}
+QLabel#statusUptime {{ font-size: {px(c, 13)}; font-weight: 700; color: {c['text']}; }}
+QLabel#statusSpeed {{ font-size: {px(c, 12)}; color: {c['text_muted']}; }}
 
 QLabel#leakName {{ font-size: {px(c, 13)}; font-weight: 700; color: {c['text']}; }}
 QLabel#leakMsg {{ font-size: {px(c, 12)}; color: {c['text_muted']}; }}
@@ -255,6 +244,14 @@ QPushButton#connectBtn:disabled {{
     background: {ghost}; border: {bw}px solid {border}; color: {c['text_muted']};
 }}
 
+QPushButton#reconnectBtn {{
+    background: {ghost}; border: {bw}px solid {border};
+    border-radius: {r - 2 if r > 6 else r}px; color: {c['text']};
+    font-size: {px(c, 13)}; font-weight: 600; min-height: 46px; padding: 0 18px;
+}}
+QPushButton#reconnectBtn:hover {{ background: {hover}; }}
+QPushButton#reconnectBtn:disabled {{ color: {c['text_dim']}; }}
+
 /* ── tool buttons ── */
 QPushButton#toolBtn {{
     background: {ghost};
@@ -284,7 +281,7 @@ QPushButton#modeBtn:hover {{ color: {c['text']}; }}
 QPushButton#modeBtn:checked {{
     background: {_hex(acc)}; border-color: {_hex(acc)}; color: {on_acc}; font-weight: 700;
 }}
-QPushButton#modeBtn:disabled {{ color: {c['text_dim']}; }}
+QPushButton#modeBtn:disabled, QPushButton#modeBtn[locked="true"] {{ color: {c['text_dim']}; }}
 QPushButton#smallPrimaryBtn {{
     background: {rgba(acc, 245)}; color: {c['on_accent']};
     border: none; border-radius: 10px; padding: 0 16px;
@@ -333,6 +330,24 @@ QLabel#settingSection {{
 QLabel#settingLabel {{ font-size: {px(c, 12)}; color: {c['text_muted']}; }}
 QLabel#settingValue {{ font-size: {px(c, 12)}; color: {c['text']}; font-weight: 600; }}
 QLabel#settingHint {{ font-size: {px(c, 11)}; color: {c['text_dim'] if dark else c['text_muted']}; }}
+QLabel#settingName {{ font-size: {px(c, 13)}; color: {c['text']}; }}
+QFrame#settingGroup {{
+    background: {ghost}; border: {bw}px solid {border}; border-radius: {rs}px;
+}}
+QFrame#settingLine {{ background: {border}; border: none; }}
+QPushButton#menuRow {{ background: transparent; border: none; border-radius: {max(2, rs - 2)}px; }}
+QPushButton#menuRow:hover, QPushButton#menuRow:focus {{ background: {hover}; }}
+QPushButton#menuRow:pressed {{ background: {press}; }}
+QPushButton#segmentBtn {{
+    background: {ghost}; border: {bw}px solid {border}; border-radius: {rs}px;
+    color: {c['text_muted']}; font-size: {px(c, 12)}; font-weight: 600; min-height: 32px;
+}}
+QPushButton#segmentBtn:hover {{ background: {hover}; color: {c['text']}; }}
+QPushButton#segmentBtn:checked {{
+    background: {_hex(acc)}; border-color: {_hex(acc)}; color: {on_acc};
+}}
+QFrame#settingNotice {{ background: {press}; border: none; border-top: 1px solid {border};
+    border-bottom-left-radius: {r + 2}px; border-bottom-right-radius: {r + 2}px; }}
 QLabel#ruleName {{ font-size: {px(c, 13)}; color: {c['text']}; font-weight: 600; }}
 QLabel#formError {{ font-size: {px(c, 11)}; color: {c['text']}; font-weight: 700; }}
 QFrame#formCard, QFrame#ruleRow {{
@@ -379,14 +394,8 @@ QListWidget#appList {{
 QListWidget#appList::item {{ padding: 6px 8px; border-radius: {rs}px; }}
 QListWidget#appList::item:hover {{ background: {hover}; }}
 QListWidget#appList::item:selected {{ background: {rgba(acc, 55)}; color: {c['text']}; }}
-QTreeWidget#locationTree {{
-    background: {c['input_bg']}; border: {bw}px solid {c['input_border']};
-    border-radius: {rs}px; color: {c['text']}; padding: 4px; outline: none;
-    font-size: {px(c, 12.5)};
-}}
-QTreeWidget#locationTree::item {{ padding: 5px 4px; border-radius: {max(2, rs - 4)}px; }}
-QTreeWidget#locationTree::item:hover {{ background: {hover}; }}
-QTreeWidget#locationTree::item:selected {{ background: {rgba(acc, 45)}; color: {c['text']}; }}
+QTreeWidget#locationTree {{ background: transparent; border: none; outline: none; }}
+QTreeWidget#locationTree::item, QTreeWidget#locationTree::branch {{ background: transparent; }}
 QListWidget#appList::indicator {{
     width: 14px; height: 14px; border-radius: 3px;
     border: 1px solid {c['text_muted']}; background: transparent;
@@ -399,7 +408,8 @@ QComboBox {{
     color: {c['text']}; padding: 5px 10px; min-height: 22px; min-width: 110px;
 }}
 QComboBox:focus {{ border-color: {rgba(acc, 200)}; }}
-QComboBox::drop-down {{ border: none; width: 22px; }}
+QComboBox::drop-down {{ border: none; width: 28px; }}
+QComboBox::down-arrow {{ image: url("{_ARROW}"); width: 14px; height: 14px; }}
 QComboBox QAbstractItemView {{
     background: {rgba(c['glass_strong'], 250)};
     border: 1px solid {border}; border-radius: {rs}px;
@@ -408,20 +418,7 @@ QComboBox QAbstractItemView {{
 }}
 QCheckBox {{ color: {c['text_muted']}; spacing: 8px; }}
 
-/* ── tabs (settings) ── */
-QTabWidget::pane {{ border: none; background: transparent; top: 0; }}
-QTabWidget::tab-bar {{ left: 18px; }}
-QTabBar {{ qproperty-drawBase: 0; }}
-QTabBar::tab {{
-    background: transparent; color: {c['text_muted']};
-    padding: 7px 12px; margin: 0 2px 8px 0;
-    border: 1px solid transparent; border-radius: {rs}px;
-    font-size: {px(c, 12)}; font-weight: 600;
-}}
-QTabBar::tab:selected {{
-    color: {on_acc}; background: {_hex(acc)}; border-color: {_hex(acc)};
-}}
-QTabBar::tab:hover:!selected {{ background: {hover}; color: {c['text']}; }}
+/* ── scroll areas ── */
 QScrollArea {{ background: transparent; border: none; }}
 QScrollArea > QWidget > QWidget {{ background: transparent; }}
 

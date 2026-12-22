@@ -3,7 +3,7 @@
 tray_helper.py — Entropy Shield system tray helper.
 Launched as a subprocess by the main process (root) running as the real user.
 
-Protocol  main → helper : "notify" | "ack_quit" | "connected" | "disconnected" | "blocked"
+Protocol  main → helper : "notify" | "ack_quit" | "connected" | "disconnected" | "blocked" | "connecting"
 Protocol  helper → main : "show"   | "toggle" | "connect"  | "disconnect" | "quit"
 """
 from __future__ import annotations
@@ -86,14 +86,75 @@ def _load_icon(path: str) -> QIcon:
     return QIcon.fromTheme("network-vpn")
 
 
+def _kde_value(files: tuple[str, ...], group: str, key: str) -> str:
+    """A value from the first of KDE's config files that has it, or ""."""
+    import configparser
+    base = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
+    for name in files:
+        cp = configparser.ConfigParser(strict=False, interpolation=None)
+        try:
+            cp.read(os.path.join(base, name), encoding="utf-8")
+            if cp.has_option(group, key):
+                return cp.get(group, key).strip()
+        except (configparser.Error, OSError, UnicodeDecodeError):
+            continue
+    return ""
+
+
+def _panel_is_dark() -> bool:
+    """Is the panel under the tray icon dark?  The icon has no background of
+    its own, so it needs the ink that shows there."""
+    desktop = os.environ.get("XDG_CURRENT_DESKTOP", "").upper()
+    if "GNOME" in desktop:
+        return True                     # its top bar is black in both modes
+    if "KDE" in desktop:
+        # A Plasma style with colours of its own, else the colour scheme's.
+        style = _kde_value(("plasmarc", "kdedefaults/plasmarc"), "Theme", "name")
+        if style.endswith(("-dark", "-light")):
+            return style.endswith("-dark")
+        rgb = _kde_value(("kdeglobals", "kdedefaults/kdeglobals"),
+                         "Colors:Window", "BackgroundNormal")
+        try:
+            r, g, b = (int(x) for x in rgb.split(",")[:3])
+            return 0.299 * r + 0.587 * g + 0.114 * b < 128
+        except ValueError:
+            pass
+    return QApplication.palette().window().color().lightness() < 128
+
+
+def _state_icon(logo: str, state: str, dark: bool) -> QIcon | None:
+    """logos/tray/<state>-<dark|light>.svg, drawn at every size a panel asks
+    for; None when it cannot be drawn."""
+    path = os.path.join(os.path.dirname(logo), "tray",
+                        f"{state}-{'dark' if dark else 'light'}.svg")
+    try:
+        from PyQt6.QtSvg import QSvgRenderer
+    except ImportError:
+        return None
+    from PyQt6.QtCore import Qt as _Qt
+    from PyQt6.QtGui import QPainter, QPixmap
+    svg = QSvgRenderer(path) if os.path.isfile(path) else None
+    if svg is None or not svg.isValid():
+        return None
+    icon = QIcon()
+    for sz in (16, 22, 24, 32, 44, 48, 64, 128):
+        pm = QPixmap(sz, sz)
+        pm.fill(_Qt.GlobalColor.transparent)
+        p = QPainter(pm)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        svg.render(p)
+        p.end()
+        icon.addPixmap(pm)
+    return icon
+
+
 class TrayHelper(QObject):
     def __init__(self, icon_path: str):
         super().__init__()
-        self._connected = False
-        self._blocked = False                 # a kill switch is cutting all traffic
+        self._state = "disconnected"
         self._icon_path = icon_path
 
-        icon = _load_icon(icon_path)
+        icon = _state_icon(icon_path, self._state, _panel_is_dark()) or _load_icon(icon_path)
 
         self._tray = QSystemTrayIcon(icon)
         self._tray.setToolTip(_tr("Entropy Shield — Disconnected"))
@@ -118,6 +179,10 @@ class TrayHelper(QObject):
         self._conn_action = QAction(_tr("Connect"))
         self._conn_action.triggered.connect(self._send_connect_toggle)
         self._menu.addAction(self._conn_action)
+        self._reconn_action = QAction(_tr("Reconnect"))
+        self._reconn_action.triggered.connect(self._send_reconnect)
+        self._reconn_action.setVisible(False)       # only with a connection
+        self._menu.addAction(self._reconn_action)
 
         # Starred Mullvad locations: one click connects there.
         self._loc_menu = QMenu(_tr("Mullvad locations"))
@@ -216,10 +281,14 @@ class TrayHelper(QObject):
         sys.stdout.flush()
 
     def _send_connect_toggle(self):
-        if self._connected:
+        if self._state in ("connected", "connecting"):
             sys.stdout.write("disconnect\n")
         else:
             sys.stdout.write("connect\n")
+        sys.stdout.flush()
+
+    def _send_reconnect(self):
+        sys.stdout.write("reconnect\n")
         sys.stdout.flush()
 
     def _send_panic(self):
@@ -238,38 +307,23 @@ class TrayHelper(QObject):
     # ── incoming messages (main → helper) ─────────────────────────
 
     def _show_state_icon(self) -> None:
-        """The logo; its glasses' lenses green while connected and red while a
-        kill switch blocks all traffic (logos/<name>-connected.png and
-        -blocked.png beside the logo).  Not connected: the plain logo."""
-        path = self._icon_path
-        state = "connected" if self._connected else "blocked" if self._blocked else ""
-        if state:
-            root, ext = os.path.splitext(path)
-            if os.path.isfile(f"{root}-{state}{ext}"):
-                path = f"{root}-{state}{ext}"
-        self._tray.setIcon(_load_icon(path))
+        """The hat and glasses; the lenses say the state: empty, amber while
+        connecting, green, or a red no-entry sign while traffic is blocked."""
+        self._tray.setIcon(_state_icon(self._icon_path, self._state, _panel_is_dark())
+                           or _load_icon(self._icon_path))
 
     def _on_cmd(self, cmd: str):
-        if cmd == "connected":
-            self._connected = True
-            self._blocked = False
+        if cmd in ("connected", "connecting", "disconnected", "blocked"):
+            self._state = cmd
             self._show_state_icon()
-            self._conn_action.setText(_tr("Disconnect"))
-            self._tray.setToolTip(_tr("Entropy Shield — Connected"))
-
-        elif cmd == "disconnected":
-            self._connected = False
-            self._blocked = False
-            self._show_state_icon()
-            self._conn_action.setText(_tr("Connect"))
-            self._tray.setToolTip(_tr("Entropy Shield — Disconnected"))
-
-        elif cmd == "blocked":
-            self._connected = False
-            self._blocked = True
-            self._conn_action.setText(_tr("Connect"))
-            self._tray.setToolTip(_tr("Entropy Shield — Blocked"))
-            self._show_state_icon()
+            self._reconn_action.setVisible(cmd in ("connected", "connecting"))
+            self._conn_action.setText(_tr("Disconnect") if cmd in ("connected", "connecting")
+                                      else _tr("Connect"))
+            self._tray.setToolTip({
+                "connected": _tr("Entropy Shield — Connected"),
+                "connecting": "Entropy Shield — " + _tr("Connecting…"),
+                "blocked": _tr("Entropy Shield — Blocked"),
+            }.get(cmd) or _tr("Entropy Shield — Disconnected"))
 
         elif cmd == "notify":
             self._tray.showMessage(

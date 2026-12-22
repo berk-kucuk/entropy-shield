@@ -10,10 +10,9 @@ Places come from files already on the machine:
 from __future__ import annotations
 
 import json
+import math
 import os
 from functools import lru_cache
-
-LAT_TOP, LAT_BOTTOM = 80.0, -56.0
 
 # Each polygon is a list of (lon, lat).  Inland seas are subtracted below.
 _LAND: list[list[tuple[float, float]]] = [
@@ -233,56 +232,39 @@ def is_land(lon: float, lat: float) -> bool:
     return any(_inside(lon, lat, p) for p in _LAND)
 
 
-# The 3° grid, precomputed from the polygons above (tests/test_worldmap.py
-# checks it still matches): building it at start-up costs half a second.
-_MASK_3 = (
-    "AAAAB+///AD4AAAAAAAAAAAAB4B/+AAAAMA/AAAAAAA/w+B/+AAAAwH//gAAA//nwHw/4AA+AI//"
-    "///+D///+B4fAAD/////////B///+BwcBAHv///////+A+//+DwEAAPf//////94A4D/+D4AACHP"
-    "/////8DAAAB//z8AAFBf/////4CAAAB///+AABf///////AAAAAf//xAAB////////AAAAAf//8A"
-    "AA99c////8AAAAAf//gAAHi4N////xAAAAAf/+AAAHBX8///8gAAAAAf/+AAACYD////8iAAAAAH"
-    "/8AAAH8A////8QAAAAAH/4AAAH//////+AAAAAAB8IAAAP/+9///8AAAAAAA4AAAAf//+j//6AAA"
-    "AAAAYCAAA///fw+fgAAAAAAAPhgAAf//vg8egAAAAAAABwAAA///uAYHCAAAAAAAAQAAAf//wAYD"
-    "AAAAAAAAAL8AAf//+AQAAAAAAAAAAD+AAP//8AAEBAAAAAAAAD/gAAH/8AAKIAAAAAAAAH/wAAH/"
-    "4AAE6AAAAAAAAH/4AAH/wAACaOAAAAAAAH//AAD/gAAAADgAAAAAAD//AAD/gAAAABgAAAAAAD//"
-    "AAD/gAAAABAAAAAAAB/+AAD/yAAAA5AAAAAAAA/+AAD/EAAAB/gAAAAAAAf+AAD/EAAAH/wAAAAA"
-    "AAf4AAB/EAAAP/4AAAAAAA/wAAB+AAAAP/4AAAAAAA/gAAA8AAAAP/4AAAAAAA/gAAA4AAAAPH4A"
-    "AAAAAA+AAAAAAAAAADwAAAAAAB8AAAAAAAAAABgCAAAAABwAAAAAAAAAAAgEAAAAABwAAAAAAAAA"
-    "AAAIAAAAABwAAAAAAAAAAAAAAAAAABgAAAAAAAAAAAAAAAAAAAgAAAAAAAAAAAAA"
-)
+def _box(poly) -> tuple[float, float, float, float]:
+    xs, ys = [x for x, _ in poly], [y for _, y in poly]
+    return min(xs), min(ys), max(xs), max(ys)
 
 
-def _grid(step: float):
-    lat = LAT_TOP - step / 2
-    while lat > LAT_BOTTOM:
-        lon = -180 + step / 2
-        while lon < 180:
-            yield lon, lat
+@lru_cache(maxsize=16)
+def land_in(west: float, north: float, east: float, south: float,
+            step: float) -> tuple[tuple[float, float], ...]:
+    """Centres (lon, lat) of the land cells of a grid laid over one window of
+    the map.  Only polygons that reach a row are tested, so a window costs a
+    few milliseconds."""
+    land = [(p, _box(p)) for p in _LAND]
+    seas = [(p, _box(p)) for p in _SEAS]
+    out = []
+    # Aligned to the whole map, so the dots do not shift between windows.
+    lat = math.ceil(north / step) * step - step / 2
+    while lat > south:
+        if lat > north:
+            lat -= step
+            continue
+        rows = [[(p, b) for p, b in group if b[1] <= lat <= b[3]]
+                for group in (land, seas)]
+        lon = math.floor(west / step) * step + step / 2
+        if lon < west:
+            lon += step
+        while lon < east and rows[0]:
+            def hit(polys) -> bool:
+                return any(b[0] <= lon <= b[2] and _inside(lon, lat, p) for p, b in polys)
+            if hit(rows[0]) and not hit(rows[1]):
+                out.append((lon, lat))
             lon += step
         lat -= step
-
-
-def compute_mask(step: float) -> list[int]:
-    return [1 if is_land(lon, lat) else 0 for lon, lat in _grid(step)]
-
-
-@lru_cache(maxsize=4)
-def land_dots(step: float = 3.0) -> tuple[tuple[float, float], ...]:
-    """Centres (lon, lat) of a regular grid's land cells."""
-    if step == 3.0:
-        import base64
-        raw = base64.b64decode(_MASK_3)
-        cells = list(_grid(step))
-        return tuple(c for i, c in enumerate(cells)
-                     if raw[i >> 3] >> (7 - (i & 7)) & 1)
-    out = [c for c in _grid(step) if is_land(*c)]
     return tuple(out)
-
-
-def project(lon: float, lat: float) -> tuple[float, float]:
-    """Equirectangular, to 0..1 on both axes inside the map's latitude band."""
-    x = (lon + 180.0) / 360.0
-    y = (LAT_TOP - lat) / (LAT_TOP - LAT_BOTTOM)
-    return x, min(1.0, max(0.0, y))
 
 
 # ── places ────────────────────────────────────────────────────────────────────
@@ -402,3 +384,11 @@ def relay_place(hostname: str) -> tuple[float, float] | None:
     if len(parts) < 2:
         return None
     return _relay_cities().get(f"{parts[0]}-{parts[1]}")
+
+
+def distance_km(a: tuple[float, float], b: tuple[float, float]) -> float:
+    """Great-circle distance between two (lon, lat) points."""
+    (lon1, lat1), (lon2, lat2) = ((math.radians(x), math.radians(y)) for x, y in (a, b))
+    h = (math.sin((lat2 - lat1) / 2) ** 2
+         + math.cos(lat1) * math.cos(lat2) * math.sin((lon2 - lon1) / 2) ** 2)
+    return 12742 * math.asin(min(1.0, math.sqrt(h)))

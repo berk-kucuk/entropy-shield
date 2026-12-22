@@ -79,6 +79,11 @@ _DEFAULTS: dict = {
         "enabled":    False,
         "rules":      [],  # [{name, uid_or_user, action}]  action: tor|direct|block
     },
+    # Domains (and their subdomains) that leave outside the tunnel: see core.split.
+    "split_tunnel": {
+        "mullvad_domains": [],     # outside Mullvad's tunnel
+        "entropy_domains": [],     # outside Tor
+    },
     # Tunnel transport the kill switch must spare (see core.firewall.detect_vpn).
     "vpn": {
         "auto_detect": True,   # WireGuard endpoints/fwmark, host routes, Tailscale
@@ -106,6 +111,8 @@ _DEFAULTS: dict = {
     "notifications": True,
     # Location keys ("se", "se got", "se-got-wg-001") starred in the Mullvad list.
     "mullvad_favorites": [],
+    # The last few locations picked there, newest first.
+    "mullvad_recent": [],
     # .desktop files started outside the Mullvad tunnel when Entropy Shield opens.
     "mullvad_autostart_apps": [],
     "mullvad_rotate_minutes": 0,       # 0 = never pick a new server on a timer
@@ -287,7 +294,7 @@ def _serve_dir(v):
 def _favorites(v):
     from core.mullvad import valid_location_key
     if not isinstance(v, list):
-        raise _Invalid("mullvad_favorites must be a list")
+        raise _Invalid("Mullvad locations must be a list")
     out: list[str] = []
     for k in v[:200]:
         if valid_location_key(k) and k not in out:
@@ -306,6 +313,14 @@ def _desktop_files(v):
                 and p not in out):
             out.append(p)
     return out
+
+
+def _domains(v):
+    """Domains for split tunneling, in the one form core.split accepts."""
+    from core.split import clean_domains
+    if not isinstance(v, list):
+        raise _Invalid("split tunnel domains must be a list")
+    return clean_domains(v)
 
 
 def _trusted(v):
@@ -354,11 +369,14 @@ _VALIDATORS = {
     ("onion_server", "serve_dir"):       _serve_dir,
     ("per_app_routing", "rules"):        _routing_rules,
     ("vpn", "allow"):                    _ip_list,
+    ("split_tunnel", "mullvad_domains"): _domains,
+    ("split_tunnel", "entropy_domains"): _domains,
     ("auto_reconnect", "delay_seconds"): _int_range(1, 3600),
     ("auto_reconnect", "max_attempts"):  _int_range(0, 100),
     ("circuit_renewal_minutes",):        _int_range(0, 10080),
     ("mode",):                           _enum("entropy", "mullvad"),
     ("mullvad_favorites",):              _favorites,
+    ("mullvad_recent",):                 _favorites,
     ("mullvad_autostart_apps",):         _desktop_files,
     ("mullvad_rotate_minutes",):         _int_range(0, 1440),
     ("trusted_networks", "networks"):    _trusted,

@@ -1,4 +1,4 @@
-"""Every Mullvad setting, in the same slide-in card as Entropy Shield's own.
+"""Mullvad's pages of the settings menu (gui/settings_panel.py).
 
 Values are read from Mullvad's settings file (core.mullvad.settings) and every
 change goes straight to Mullvad through its CLI, so there is nothing to save:
@@ -8,24 +8,22 @@ from __future__ import annotations
 
 import os
 
-from PyQt6.QtCore import QEasingCurve, QPropertyAnimation, QRect, QRectF, Qt, QTimer, QUrl, pyqtSignal
-from PyQt6.QtGui import QColor, QDesktopServices, QIcon, QPainter
+from PyQt6.QtCore import QObject, Qt, QTimer, QUrl, pyqtSignal
+from PyQt6.QtGui import QDesktopServices, QIcon
 from PyQt6.QtWidgets import (
-    QComboBox, QDialog, QFrame, QHBoxLayout, QLabel, QLineEdit, QListWidget,
-    QListWidgetItem, QMessageBox, QPushButton, QScrollArea, QSizePolicy,
-    QSpinBox, QTabWidget, QVBoxLayout, QWidget,
+    QComboBox, QDialog, QHBoxLayout, QLabel, QLineEdit, QListWidget,
+    QListWidgetItem, QMessageBox, QPushButton, QVBoxLayout, QWidget,
 )
 
 from core import mullvad
 from core.config import cfg
 from core.torify import apps
-from gui import icons
+from gui.domain_list import DomainList
 from gui.i18n import _ as _tr
 from gui.mullvad_panel import JobRunner
-from gui.themes import current as theme
-from gui.widgets import ToggleSwitch, paint_modal_backdrop
+from gui.settings_ui import Page, button, hint, spinbox
+from gui.widgets import ToggleSwitch
 
-_MARGIN = 14
 ACCOUNT_URL = "https://mullvad.net/account"
 
 _OBFUSCATION = (
@@ -52,23 +50,27 @@ def _proc_name(pid: int) -> str:
 
 
 class _AppPicker(QDialog):
-    """Pick an installed app to start outside the Mullvad tunnel."""
+    """Pick an installed app to start outside the Mullvad tunnel (or Tor)."""
 
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, tor: bool = False):
         super().__init__(parent)
         self.setObjectName("torifyDialog")
-        self.setWindowTitle(_tr("Launch an app outside the tunnel"))
+        self.setWindowTitle(_tr("Launch an app outside Tor…").rstrip("….") if tor
+                            else _tr("Launch an app outside the tunnel"))
         self.resize(440, 520)
         self.argv: list[str] = []
         self.path = ""                     # the picked app's .desktop file
         v = QVBoxLayout(self)
         v.setContentsMargins(18, 16, 18, 16)
         v.setSpacing(10)
-        title = QLabel(_tr("LAUNCH OUTSIDE THE TUNNEL"))
+        title = QLabel(_tr("APPS OUTSIDE TOR") if tor
+                       else _tr("LAUNCH OUTSIDE THE TUNNEL"))
         title.setObjectName("sectionTitle")
         v.addWidget(title)
-        note = QLabel(_tr("The app's traffic skips Mullvad and goes out over your "
-                          "normal connection."))
+        note = QLabel(_tr("The app connects directly, without Tor. Close it first if it "
+                          "is already open. Flatpak and Snap apps are not supported.") if tor
+                      else _tr("The app's traffic skips Mullvad and goes out over your "
+                               "normal connection."))
         note.setObjectName("sectionHint")
         note.setWordWrap(True)
         v.addWidget(note)
@@ -120,339 +122,272 @@ class _AppPicker(QDialog):
         self.accept()
 
 
-class MullvadSettings(QWidget):
+class MullvadPages(QObject):
     changed = pyqtSignal()        # a setting the location list depends on changed
 
-    def __init__(self, parent: QWidget, log, relays_fn):
-        super().__init__(parent)
+    def __init__(self, panel: QWidget, log, relays_fn, split_fn):
+        super().__init__(panel)
+        self._panel = panel
         self._log = log
         self._relays_fn = relays_fn          # the panel's relay list (for providers)
+        self._split_fn = split_fn            # "split_reload"/"split_status" → state
         self._jobs = JobRunner(log)
         self._st = mullvad.Settings()
         self._toggles: dict[str, ToggleSwitch] = {}
         self._blockers: dict[str, ToggleSwitch] = {}
         self._devices: list[str] = []
         self._this_device = ""
+        self._acct_number = ""
         self._loading = False
-
-        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
-        self.setGeometry(parent.rect())
-        self._card = QFrame(self)
-        self._card.setObjectName("settingsCard")
-        lay = QVBoxLayout(self._card)
-        lay.setContentsMargins(0, 0, 0, 0)
-        lay.setSpacing(0)
-        lay.addWidget(self._build_header())
-        self._tabs = QTabWidget()
-        self._tabs.addTab(self._scroll(self._tab_vpn()), _tr("VPN"))
-        self._tabs.addTab(self._scroll(self._tab_dns()), "DNS")
-        self._tabs.addTab(self._scroll(self._tab_network()), _tr("Connection"))
-        self._tabs.addTab(self._scroll(self._tab_split()), _tr("Split tunneling"))
-        self._tabs.addTab(self._scroll(self._tab_account()), _tr("Account"))
-        self._search.attach(self._tabs)
-        lay.addWidget(self._tabs, 1)
-
-        self._anim = QPropertyAnimation(self._card, b"geometry")
-        self._anim.setDuration(300)
-        self._anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._own_relays: list = []
+        self._open = ""                      # the page on screen
         self._split_timer = QTimer(self, interval=3000)
         self._split_timer.timeout.connect(self._load_split)
-        self.hide()
 
-    # ── overlay ───────────────────────────────────────────────────────────────
+    # ── called by the settings menu ───────────────────────────────────────────
 
-    def _card_rect(self) -> QRect:
-        m = _MARGIN
-        return QRect(m, m, self.width() - 2 * m, self.height() - 2 * m)
+    def build(self) -> list[Page]:
+        return [self._page_vpn(), self._page_dns(), self._page_connection(),
+                self._page_account()]
 
-    def open(self) -> None:
-        self.setGeometry(self.parent().rect())
-        dest = self._card_rect()
-        self._card.setGeometry(self.width(), dest.y(), dest.width(), dest.height())
-        self._close_x.setIcon(icons.icon("x", theme()["text_muted"]))
-        self._search.reset()
-        self.reload()
-        self._split_timer.start()
-        self.show()
-        self.raise_()
-        self._anim.setStartValue(self._card.geometry())
-        self._anim.setEndValue(dest)
-        self._anim.start()
+    def enter(self, key: str) -> None:
+        """One of the pages is shown: read what it needs from Mullvad."""
+        self._open = key
+        if not mullvad.available():
+            return
+        if key == "split":
+            wanted = cfg().get("split_tunnel", "mullvad_domains")
+            if wanted != self._domains.domains():
+                self._domains.set_domains(wanted)
+            self._show_auto_apps()
+            self._ask_split("split_status")
+            self._load_split()
+            self._split_timer.start()
+        else:
+            self.reload()
 
-    def close_panel(self) -> None:
+    def leave(self) -> None:
+        self._open = ""
         self._split_timer.stop()
-        dest = self._card_rect()
-        self._anim.stop()
-        self._anim.setStartValue(self._card.geometry())
-        self._anim.setEndValue(QRect(self.width(), dest.y(), dest.width(), dest.height()))
-        try:
-            self._anim.finished.disconnect(self._closed)
-        except (TypeError, RuntimeError):
-            pass
-        self._anim.finished.connect(self._closed)
-        self._anim.start()
-
-    def _closed(self) -> None:
-        self._anim.finished.disconnect(self._closed)
-        self.hide()
-
-    def paintEvent(self, _e) -> None:
-        p = QPainter(self)
-        paint_modal_backdrop(p, self)
-
-    def mousePressEvent(self, e) -> None:
-        if not self._card.geometry().contains(e.pos()):
-            self.close_panel()
-
-    def _build_header(self) -> QWidget:
-        w = QWidget()
-        w.setFixedHeight(68)
-        h = QHBoxLayout(w)
-        h.setContentsMargins(20, 0, 16, 0)
-        title = QLabel(_tr("Mullvad settings"))
-        title.setObjectName("panelTitle")
-        close = QPushButton()
-        close.setObjectName("settingsBtn")
-        close.setIconSize(icons.qsize(16))
-        close.setCursor(Qt.CursorShape.PointingHandCursor)
-        close.clicked.connect(self.close_panel)
-        self._close_x = close
-        from gui.search import SettingsSearch
-        self._search = SettingsSearch()
-        self._search.setFixedWidth(190)
-        h.addWidget(title)
-        h.addStretch()
-        h.addWidget(self._search)
-        h.addSpacing(6)
-        h.addWidget(close)
-        return w
 
     # ── building blocks ───────────────────────────────────────────────────────
 
-    @staticmethod
-    def _scroll(inner: QWidget) -> QScrollArea:
-        area = QScrollArea()
-        area.setWidgetResizable(True)
-        area.setWidget(inner)
-        area.setFrameShape(QFrame.Shape.NoFrame)
-        area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        return area
-
-    @staticmethod
-    def _page() -> tuple[QWidget, QVBoxLayout]:
-        w = QWidget()
-        lay = QVBoxLayout(w)
-        lay.setContentsMargins(20, 14, 20, 18)
-        lay.setSpacing(12)
-        return w, lay
-
-    @staticmethod
-    def _section(text: str) -> QLabel:
-        lbl = QLabel(text)
-        lbl.setObjectName("settingSection")
-        return lbl
-
-    @staticmethod
-    def _hint(text: str) -> QLabel:
-        lbl = QLabel(text)
-        lbl.setObjectName("settingHint")
-        lbl.setWordWrap(True)
-        lbl.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-        return lbl
-
-    def _switch_row(self, title: str, desc: str, on_toggle) -> tuple[QHBoxLayout, ToggleSwitch]:
-        row = QHBoxLayout()
-        row.setSpacing(12)
-        text = QVBoxLayout()
-        text.setSpacing(2)
-        name = QLabel(title)
-        name.setObjectName("layerName")
-        text.addWidget(name)
-        if desc:
-            text.addWidget(self._hint(desc))
-        row.addLayout(text, 1)
-        sw = ToggleSwitch(checked=False)
-        sw.toggled.connect(lambda v: None if self._loading else on_toggle(v))
-        row.addWidget(sw, alignment=Qt.AlignmentFlag.AlignTop)
-        return row, sw
-
-    def _flag(self, lay: QVBoxLayout, key: str, title: str, desc: str = "") -> None:
-        row, sw = self._switch_row(title, desc, lambda v: self._set_flag(key, v))
+    def _flag(self, p: Page, key: str, title: str, desc: str = "") -> None:
+        sw = p.switch(title, desc)
+        sw.toggled.connect(lambda v: self._set_flag(key, v))
         self._toggles[key] = sw
-        lay.addLayout(row)
+
+    def _choice(self, p: Page, title: str, options, fn, relist: bool = False) -> QComboBox:
+        combo = QComboBox()
+        for key, text in options:
+            combo.addItem(text, key)
+        combo.setFixedWidth(190)
+        combo.activated.connect(
+            lambda _i: self._set_value(fn, combo.currentData(), relist=relist))
+        p.row(title, combo)
+        return combo
 
     @staticmethod
-    def _field_row(label: str, widget: QWidget) -> QHBoxLayout:
-        row = QHBoxLayout()
-        lbl = QLabel(label)
-        lbl.setObjectName("settingLabel")
-        row.addWidget(lbl, 1)
-        row.addWidget(widget)
-        return row
+    def _list() -> QListWidget:
+        lst = QListWidget()
+        lst.setObjectName("appList")
+        lst.hide()                      # until there is something in it
+        return lst
 
-    # ── tabs ──────────────────────────────────────────────────────────────────
+    @staticmethod
+    def _fit(lst: QListWidget, most: int = 6) -> None:
+        """As tall as its lines, up to *most*; an empty box says nothing."""
+        n = lst.count()
+        lst.setVisible(n > 0)
+        if n:
+            lst.setFixedHeight(min(n, most) * max(28, lst.sizeHintForRow(0)) + 12)
 
-    def _tab_vpn(self) -> QWidget:
-        w, lay = self._page()
-        lay.addWidget(self._section(_tr("CONNECTION")))
-        self._flag(lay, "auto_connect", _tr("Auto-connect"),
+    @staticmethod
+    def _line(*widgets) -> QWidget:
+        """Widgets side by side; the first takes the spare room."""
+        box = QWidget()
+        h = QHBoxLayout(box)
+        h.setContentsMargins(0, 0, 0, 0)
+        for i, w in enumerate(widgets):
+            h.addWidget(w, 0 if i else 1)
+        return box
+
+    # ── pages ─────────────────────────────────────────────────────────────────
+
+    def _page_vpn(self) -> Page:
+        p = Page("vpn", _tr("VPN"), "shield-check", "mullvad")
+        p.section(_tr("CONNECTION"))
+        self._flag(p, "auto_connect", _tr("Auto-connect"),
                    _tr("Connect automatically when the Mullvad service starts."))
-        self._flag(lay, "lockdown", _tr("Lockdown mode"),
+        self._flag(p, "lockdown", _tr("Lockdown mode"),
                    _tr("No internet at all while Mullvad is disconnected"))
-        row, _sw = self._switch_row(
-            _tr("Kill switch"),
-            _tr("Always on: Mullvad blocks traffic while the tunnel reconnects "
-                "or fails."), lambda _v: None)
-        _sw.setChecked(True, silent=True)
-        _sw.setEnabled(False)
-        lay.addLayout(row)
-        self._flag(lay, "allow_lan", _tr("Local network sharing"),
+        always = p.switch(_tr("Kill switch"),
+                          _tr("Always on: Mullvad blocks traffic while the tunnel "
+                              "reconnects or fails."), checked=True)
+        always.setEnabled(False)
+        self._flag(p, "allow_lan", _tr("Local network sharing"),
                    _tr("Reach printers and other devices on your local network "
                        "while connected."))
 
-        lay.addWidget(self._section(_tr("PRIVACY")))
-        self._flag(lay, "daita", "DAITA",
+        p.section(_tr("PRIVACY"))
+        self._flag(p, "daita", "DAITA",
                    _tr("Defence against AI-guided traffic analysis: hides traffic "
                        "patterns with padding and cover traffic."))
-        self._flag(lay, "daita_direct_only", _tr("DAITA: direct only"),
+        self._flag(p, "daita_direct_only", _tr("DAITA: direct only"),
                    _tr("Only connect to servers that support DAITA, without "
                        "routing through a second one."))
-        self._flag(lay, "multihop", _tr("Multihop"),
+        self._flag(p, "multihop", _tr("Multihop"),
                    _tr("Route traffic through an entry and an exit server. Pick "
                        "both in the location list."))
-        self._flag(lay, "quantum", _tr("Quantum-resistant tunnel"),
+        self._flag(p, "quantum", _tr("Quantum-resistant tunnel"),
                    _tr("Protect the tunnel's key exchange against future "
                        "quantum computers."))
-        self._flag(lay, "ipv6", _tr("IPv6 in the tunnel"),
+        self._flag(p, "ipv6", _tr("IPv6 in the tunnel"),
                    _tr("Send IPv6 traffic through the tunnel as well."))
-        lay.addStretch()
-        return w
+        return p
 
-    def _tab_dns(self) -> QWidget:
-        w, lay = self._page()
-        lay.addWidget(self._section(_tr("DNS CONTENT BLOCKERS")))
-        lay.addWidget(self._hint(_tr("Mullvad's DNS can block these domain lists. "
-                                     "They do not apply with a custom DNS server.")))
+    def _page_dns(self) -> Page:
+        p = Page("dns", "DNS", "globe-lock", "mullvad")
+        p.section(_tr("DNS CONTENT BLOCKERS"),
+                  _tr("Mullvad's DNS can block these domain lists. "
+                      "They do not apply with a custom DNS server."))
         for key, title in _BLOCKERS:
-            row, sw = self._switch_row(title, "", lambda _v: self._apply_blockers())
+            sw = p.switch(title)
+            sw.toggled.connect(lambda _v: self._apply_blockers())
             self._blockers[key] = sw
-            lay.addLayout(row)
 
-        lay.addWidget(self._section(_tr("CUSTOM DNS SERVER")))
-        row, self._custom_dns = self._switch_row(
-            _tr("Use a custom DNS server"),
-            _tr("Your own resolvers instead of Mullvad's. Separate several with commas."),
-            self._on_custom_dns)
-        lay.addLayout(row)
-        dns_row = QHBoxLayout()
+        p.section(_tr("CUSTOM DNS SERVER"))
+        self._custom_dns = ToggleSwitch(checked=False)
+        self._custom_dns.toggled.connect(self._on_custom_dns)
         self._dns_edit = QLineEdit()
         self._dns_edit.setPlaceholderText("194.242.2.2, 2a07:e340::2")
         self._dns_edit.returnPressed.connect(self._apply_custom_dns)
-        apply = QPushButton(_tr("Apply"))
-        apply.setObjectName("closeBtn")
-        apply.clicked.connect(self._apply_custom_dns)
-        dns_row.addWidget(self._dns_edit, 1)
-        dns_row.addWidget(apply)
-        lay.addLayout(dns_row)
-        lay.addStretch()
-        return w
+        p.row(_tr("Use a custom DNS server"), self._custom_dns,
+              _tr("Your own resolvers instead of Mullvad's. Separate several with commas."),
+              under=self._line(self._dns_edit,
+                               button(_tr("Apply"), self._apply_custom_dns)))
+        return p
 
-    def _tab_network(self) -> QWidget:
-        w, lay = self._page()
-        lay.addWidget(self._section(_tr("ANTI-CENSORSHIP")))
-        lay.addWidget(self._hint(_tr("Disguise WireGuard traffic on networks that "
-                                     "block VPNs. Automatic tries the methods in turn.")))
-        self._obf = QComboBox()
-        for key, text in _OBFUSCATION:
-            self._obf.addItem(text, key)
-        self._obf.activated.connect(lambda _i: self._set_value(
-            mullvad.set_obfuscation, self._obf.currentData()))
-        lay.addLayout(self._field_row(_tr("Method"), self._obf))
+    def _page_connection(self) -> Page:
+        p = Page("connection", _tr("Connection"), "globe", "mullvad")
+        p.section(_tr("ANTI-CENSORSHIP"),
+                  _tr("Disguise WireGuard traffic on networks that "
+                      "block VPNs. Automatic tries the methods in turn."))
+        self._obf = self._choice(p, _tr("Method"), _OBFUSCATION, mullvad.set_obfuscation)
 
-        lay.addWidget(self._section(_tr("TUNNEL")))
-        self._ipver = QComboBox()
-        for key, text in _IP_VERSIONS:
-            self._ipver.addItem(text, key)
-        self._ipver.activated.connect(lambda _i: self._set_value(
-            mullvad.set_ip_version, self._ipver.currentData()))
-        lay.addLayout(self._field_row(_tr("IP version"), self._ipver))
-        self._mtu = QSpinBox()
-        self._mtu.setRange(1279, 1420)
+        p.section(_tr("TUNNEL"))
+        self._ipver = self._choice(p, _tr("IP version"), _IP_VERSIONS, mullvad.set_ip_version)
+        self._mtu = spinbox(1279, 1420, 130)
         self._mtu.setSpecialValueText(_tr("Default"))
-        self._mtu.setFixedWidth(130)
         self._mtu.editingFinished.connect(self._apply_mtu)
-        lay.addLayout(self._field_row("MTU", self._mtu))
-        lay.addWidget(self._hint(_tr("Lower it only if sites stall or load partly. "
-                                     "1280–1420; Default lets Mullvad choose.")))
+        p.row("MTU", self._mtu, _tr("Lower it only if sites stall or load partly. "
+                                    "1280–1420; Default lets Mullvad choose."))
 
-        lay.addWidget(self._section(_tr("SERVER FILTERS")))
-        self._own = QComboBox()
-        for key, text in _OWNERSHIP:
-            self._own.addItem(text, key)
-        self._own.activated.connect(lambda _i: self._set_value(
-            mullvad.set_ownership, self._own.currentData(), relist=True))
-        lay.addLayout(self._field_row(_tr("Ownership"), self._own))
-        lbl = QLabel(_tr("Hosting providers"))
-        lbl.setObjectName("settingLabel")
-        lay.addWidget(lbl)
-        self._prov = QListWidget()
-        self._prov.setObjectName("appList")
-        self._prov.setMinimumHeight(170)
-        lay.addWidget(self._prov)
-        prov_row = QHBoxLayout()
-        prov_row.addWidget(self._hint(_tr("None ticked: any provider.")), 1)
-        apply = QPushButton(_tr("Apply"))
-        apply.setObjectName("closeBtn")
-        apply.clicked.connect(self._apply_providers)
-        prov_row.addWidget(apply)
-        lay.addLayout(prov_row)
-        lay.addStretch()
-        return w
+        p.section(_tr("SERVER FILTERS"))
+        self._own = self._choice(p, _tr("Ownership"), _OWNERSHIP, mullvad.set_ownership,
+                                 relist=True)
+        self._prov = self._list()
+        self._prov_apply = button(_tr("Apply"), self._apply_providers)
+        self._prov_apply.hide()
+        p.row(_tr("Hosting providers"), self._prov_apply,
+              _tr("None ticked: any provider."), under=self._prov)
+        return p
 
-    def _tab_split(self) -> QWidget:
-        w, lay = self._page()
-        lay.addWidget(self._section(_tr("SPLIT TUNNELING")))
-        lay.addWidget(self._hint(_tr("Apps launched from here skip the tunnel and use "
-                                     "your normal connection, while everything else "
-                                     "stays in Mullvad.")))
-        launch = QPushButton(_tr("Launch an app outside the tunnel…"))
-        launch.setObjectName("toolBtn")
-        launch.clicked.connect(self._launch_excluded)
-        lay.addWidget(launch)
-        lbl = QLabel(_tr("Running outside the tunnel"))
-        lbl.setObjectName("settingLabel")
-        lay.addWidget(lbl)
-        self._split_list = QListWidget()
-        self._split_list.setObjectName("appList")
-        self._split_list.setMinimumHeight(180)
-        lay.addWidget(self._split_list)
-        stop = QPushButton(_tr("Return to the tunnel"))
-        stop.setObjectName("closeBtn")
-        stop.clicked.connect(self._unexclude)
-        lay.addWidget(stop, alignment=Qt.AlignmentFlag.AlignRight)
+    def build_split(self, p: Page) -> None:
+        """Mullvad's half of the split tunneling page."""
+        p.section(_tr("DOMAINS OUTSIDE THE TUNNEL"),
+                  _tr("These domains and their subdomains use your normal "
+                      "connection and see your real IP address. Other "
+                      "sites on the same servers do too."))
+        p.free(hint(_tr("Turn off DNS over HTTPS in your browser, or some "
+                        "subdomains may not be recognised.")))
+        self._domains = DomainList()
+        self._domains.changed.connect(self._save_domains)
+        p.free(self._domains)
 
-        lay.addWidget(self._section(_tr("START OUTSIDE THE TUNNEL")))
-        lay.addWidget(self._hint(_tr("These apps start outside the tunnel each time "
-                                     "Entropy Shield opens in Mullvad mode. An app that "
-                                     "is already running is not moved.")))
-        self._auto_list = QListWidget()
-        self._auto_list.setObjectName("appList")
-        self._auto_list.setMinimumHeight(110)
-        lay.addWidget(self._auto_list)
-        row = QHBoxLayout()
-        row.addStretch()
-        rm = QPushButton(_tr("Remove"))
-        rm.setObjectName("closeBtn")
-        rm.clicked.connect(self._remove_auto_app)
-        add = QPushButton(_tr("Add an app…"))
-        add.setObjectName("toolBtn")
-        add.clicked.connect(self._add_auto_app)
-        row.addWidget(rm)
-        row.addWidget(add)
-        lay.addLayout(row)
-        self._show_auto_apps()
-        lay.addStretch()
-        return w
+        p.section(_tr("SPLIT TUNNELING"),
+                  _tr("Apps launched from here skip the tunnel and use "
+                      "your normal connection, while everything else "
+                      "stays in Mullvad."))
+        p.free(button(_tr("Launch an app outside the tunnel…"), self._launch_excluded,
+                      "toolBtn"))
+        self._split_list = self._list()
+        self._return_btn = button(_tr("Return to the tunnel"), self._unexclude)
+        p.row(_tr("Running outside the tunnel"),
+              self._return_btn, under=self._split_list)
+
+        p.section(_tr("START OUTSIDE THE TUNNEL"),
+                  _tr("These apps start outside the tunnel each time "
+                      "Entropy Shield opens in Mullvad mode. An app that "
+                      "is already running is not moved."))
+        self._auto_list = self._list()
+        p.free(self._auto_list)
+        spare = QWidget()
+        self._auto_remove = button(_tr("Remove"), self._remove_auto_app)
+        p.free(self._line(spare, self._auto_remove,
+                          button(_tr("Add an app…"), self._add_auto_app)))
+
+    def _page_account(self) -> Page:
+        p = Page("account", _tr("Account"), "user", "mullvad")
+        p.section(_tr("ACCOUNT"))
+        self._acct = QLabel()
+        self._acct.setObjectName("settingValue")
+        self._acct.setWordWrap(True)
+        p.free(self._acct)
+        self._number = QLabel()
+        self._number.setObjectName("settingLabel")
+        self._number.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self._show_num = QPushButton(_tr("Show"))
+        self._show_num.setObjectName("ghostBtn")
+        self._show_num.setCheckable(True)
+        self._show_num.toggled.connect(lambda _v: self._render_number())
+        p.free(self._line(self._number, self._show_num))
+        btns = QHBoxLayout()
+        self._logout_btn = button(_tr("Log out"), self._logout)
+        self._create_btn = button(_tr("Create account"), self._create)
+        btns.addWidget(button(_tr("Add time on mullvad.net"),
+                              lambda: QDesktopServices.openUrl(QUrl(ACCOUNT_URL))))
+        btns.addWidget(self._logout_btn)
+        btns.addWidget(self._create_btn)
+        btns.addStretch()
+        p.free(btns)
+
+        p.section(_tr("REDEEM A VOUCHER"))
+        self._voucher = QLineEdit()
+        self._voucher.setPlaceholderText("XXXX-XXXX-XXXX-XXXX")
+        p.free(self._line(self._voucher, button(_tr("Redeem"), self._redeem)))
+
+        p.section(_tr("DEVICES"), _tr("An account can be used on up to five devices."))
+        self._dev_list = self._list()
+        p.free(self._dev_list)
+        self._revoke_btn = button(_tr("Remove device"), self._revoke)
+        p.free(self._revoke_btn, Qt.AlignmentFlag.AlignRight)
+
+        p.section(_tr("APP"))
+        self._version = QLabel()
+        self._version.setObjectName("settingLabel")
+        p.free(self._version)
+        self._flag(p, "beta", _tr("Beta program"),
+                   _tr("Get notified about Mullvad beta versions."))
+        p.free(button(_tr("Reset Mullvad settings…"), self._reset), Qt.AlignmentFlag.AlignLeft)
+        return p
+
+    def _save_domains(self) -> None:
+        cfg().set("split_tunnel", "mullvad_domains", self._domains.domains())
+        cfg().save()
+        self._ask_split("split_reload")
+        # Addresses are looked up right after; show them when they are in.
+        QTimer.singleShot(3000, lambda: self._ask_split("split_status"))
+
+    def _ask_split(self, command: str) -> None:
+        if command == "split_status" and not self._domains.domains():
+            return
+
+        def _show(state: dict) -> None:
+            on = state.get("mode") == "mullvad" or state.get("error")
+            self._domains.show_state(state if on else {})
+        self._jobs.run(lambda: self._split_fn(command), _show,
+                       lambda err: self._domains.show_state({"error": err}))
 
     def _show_auto_apps(self) -> None:
         from core.torify.launcher import LaunchError, parse_desktop
@@ -465,9 +400,11 @@ class MullvadSettings(QWidget):
             it = QListWidgetItem(name)
             it.setData(Qt.ItemDataRole.UserRole, path)
             self._auto_list.addItem(it)
+        self._fit(self._auto_list)
+        self._auto_remove.setVisible(self._auto_list.count() > 0)
 
     def _add_auto_app(self) -> None:
-        dlg = _AppPicker(self.window())
+        dlg = _AppPicker(self._panel.window())
         if not (dlg.exec() and dlg.path):
             return
         apps_ = list(cfg().get("mullvad_autostart_apps") or [])
@@ -487,82 +424,34 @@ class MullvadSettings(QWidget):
         cfg().save()
         self._show_auto_apps()
 
-    def _tab_account(self) -> QWidget:
-        w, lay = self._page()
-        lay.addWidget(self._section(_tr("ACCOUNT")))
-        self._acct = QLabel()
-        self._acct.setObjectName("settingValue")
-        self._acct.setWordWrap(True)
-        lay.addWidget(self._acct)
-        num_row = QHBoxLayout()
-        self._number = QLabel()
-        self._number.setObjectName("settingLabel")
-        self._number.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        self._show_num = QPushButton(_tr("Show"))
-        self._show_num.setObjectName("ghostBtn")
-        self._show_num.setCheckable(True)
-        self._show_num.toggled.connect(lambda _v: self._render_number())
-        num_row.addWidget(self._number, 1)
-        num_row.addWidget(self._show_num)
-        lay.addLayout(num_row)
-        self._acct_number = ""
-        btns = QHBoxLayout()
-        buy = QPushButton(_tr("Add time on mullvad.net"))
-        buy.setObjectName("closeBtn")
-        buy.clicked.connect(lambda: QDesktopServices.openUrl(QUrl(ACCOUNT_URL)))
-        self._logout_btn = QPushButton(_tr("Log out"))
-        self._logout_btn.setObjectName("closeBtn")
-        self._logout_btn.clicked.connect(self._logout)
-        self._create_btn = QPushButton(_tr("Create account"))
-        self._create_btn.setObjectName("closeBtn")
-        self._create_btn.clicked.connect(self._create)
-        btns.addWidget(buy)
-        btns.addWidget(self._logout_btn)
-        btns.addWidget(self._create_btn)
-        lay.addLayout(btns)
-
-        lay.addWidget(self._section(_tr("REDEEM A VOUCHER")))
-        vrow = QHBoxLayout()
-        self._voucher = QLineEdit()
-        self._voucher.setPlaceholderText("XXXX-XXXX-XXXX-XXXX")
-        redeem = QPushButton(_tr("Redeem"))
-        redeem.setObjectName("closeBtn")
-        redeem.clicked.connect(self._redeem)
-        vrow.addWidget(self._voucher, 1)
-        vrow.addWidget(redeem)
-        lay.addLayout(vrow)
-
-        lay.addWidget(self._section(_tr("DEVICES")))
-        lay.addWidget(self._hint(_tr("An account can be used on up to five devices.")))
-        self._dev_list = QListWidget()
-        self._dev_list.setObjectName("appList")
-        self._dev_list.setMinimumHeight(150)
-        lay.addWidget(self._dev_list)
-        revoke = QPushButton(_tr("Remove device"))
-        revoke.setObjectName("closeBtn")
-        revoke.clicked.connect(self._revoke)
-        lay.addWidget(revoke, alignment=Qt.AlignmentFlag.AlignRight)
-
-        lay.addWidget(self._section(_tr("APP")))
-        self._version = QLabel()
-        self._version.setObjectName("settingLabel")
-        lay.addWidget(self._version)
-        self._flag(lay, "beta", _tr("Beta program"),
-                   _tr("Get notified about Mullvad beta versions."))
-        reset = QPushButton(_tr("Reset Mullvad settings…"))
-        reset.setObjectName("closeBtn")
-        reset.clicked.connect(self._reset)
-        lay.addWidget(reset, alignment=Qt.AlignmentFlag.AlignLeft)
-        lay.addStretch()
-        return w
-
     # ── loading ───────────────────────────────────────────────────────────────
 
     def reload(self) -> None:
         self._jobs.run(lambda: (mullvad.settings(), mullvad.account(), mullvad.version()),
                        self._populate)
+        if self._open == "connection" and not self._relays():
+            # The location list loads in Mullvad mode only.
+            self._jobs.run(mullvad.relays, self._keep_relays, lambda _e: None)
         self._jobs.run(mullvad.devices, self._show_devices, lambda _e: self._show_devices([]))
-        self._load_split()
+
+    def _relays(self) -> list:
+        return self._relays_fn() or self._own_relays
+
+    def _keep_relays(self, relays: list) -> None:
+        self._own_relays = relays
+        self._show_providers()
+
+    def _show_providers(self) -> None:
+        self._prov.clear()
+        for name in mullvad.providers(self._relays()):
+            it = QListWidgetItem(name)
+            it.setFlags(it.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+            it.setCheckState(Qt.CheckState.Checked if name in self._st.providers
+                             else Qt.CheckState.Unchecked)
+            self._prov.addItem(it)
+        self._fit(self._prov)
+        # Without the list, applying it would clear the filter.
+        self._prov_apply.setVisible(self._prov.count() > 0)
 
     def _populate(self, result) -> None:
         st, acct, ver = result
@@ -577,19 +466,14 @@ class MullvadSettings(QWidget):
                 sw.setChecked(bool(st.blockers.get(key)), silent=True)
                 sw.setEnabled(not st.custom_dns)
             self._custom_dns.setChecked(bool(st.custom_dns), silent=True)
-            self._dns_edit.setText(", ".join(st.dns_servers))
+            if not self._dns_edit.hasFocus():
+                self._dns_edit.setText(", ".join(st.dns_servers))
             self._dns_edit.setEnabled(bool(st.custom_dns))
             self._select(self._obf, st.obfuscation)
             self._select(self._ipver, st.ip_version)
             self._select(self._own, st.ownership)
             self._mtu.setValue(st.mtu or self._mtu.minimum())
-            self._prov.clear()
-            for name in mullvad.providers(self._relays_fn()):
-                it = QListWidgetItem(name)
-                it.setFlags(it.flags() | Qt.ItemFlag.ItemIsUserCheckable)
-                it.setCheckState(Qt.CheckState.Checked if name in st.providers
-                                 else Qt.CheckState.Unchecked)
-                self._prov.addItem(it)
+            self._show_providers()
         finally:
             self._loading = False
         self._this_device = acct.device
@@ -633,10 +517,10 @@ class MullvadSettings(QWidget):
             it = QListWidgetItem(text)
             it.setData(Qt.ItemDataRole.UserRole, n)
             self._dev_list.addItem(it)
+        self._fit(self._dev_list)
+        self._revoke_btn.setVisible(self._dev_list.count() > 0)
 
     def _load_split(self) -> None:
-        if not self.isVisible() and self._split_list.count():
-            return
         self._jobs.run(mullvad.excluded_pids, self._show_split, lambda _e: None)
 
     def _show_split(self, pids: list) -> None:
@@ -649,6 +533,8 @@ class MullvadSettings(QWidget):
             self._split_list.addItem(it)
             if pid == keep:
                 self._split_list.setCurrentItem(it)
+        self._fit(self._split_list)
+        self._return_btn.setVisible(self._split_list.count() > 0)
 
     # ── changes ───────────────────────────────────────────────────────────────
 
@@ -697,11 +583,11 @@ class MullvadSettings(QWidget):
     def _apply_providers(self) -> None:
         names = [self._prov.item(i).text() for i in range(self._prov.count())
                  if self._prov.item(i).checkState() == Qt.CheckState.Checked]
-        known = mullvad.providers(self._relays_fn())
+        known = mullvad.providers(self._relays())
         self._jobs.run(lambda: mullvad.set_providers(names, known), self._after(relist=True))
 
     def _launch_excluded(self) -> None:
-        dlg = _AppPicker(self.window())
+        dlg = _AppPicker(self._panel.window())
         if dlg.exec() and dlg.argv:
             argv = dlg.argv
             self._jobs.run(lambda: mullvad.launch_excluded(argv), lambda _r: (
@@ -718,7 +604,7 @@ class MullvadSettings(QWidget):
     def _confirm(self, title: str, text: str) -> bool:
         box = QMessageBox(QMessageBox.Icon.Question, title, text,
                           QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
-                          self.window())
+                          self._panel.window())
         box.setDefaultButton(QMessageBox.StandardButton.Cancel)
         return box.exec() == QMessageBox.StandardButton.Yes
 
@@ -757,7 +643,7 @@ class MullvadSettings(QWidget):
                                  "way to log in.")):
             return
         self._jobs.run(mullvad.create_account, lambda _r: (
-            self._log("[MULLVAD] New account created; see the Account tab."),
+            self._log("[MULLVAD] New account created; see Settings → Account."),
             self.reload(), self.changed.emit()))
 
     def _reset(self) -> None:

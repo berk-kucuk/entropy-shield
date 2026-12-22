@@ -115,6 +115,44 @@ class DaemonClient:
             pass
 
 
+def split_request(command: str, session: "DaemonClient | None" = None,
+                  timeout: float = 20.0) -> dict:
+    """Send split_reload / split_status and return the daemon's state.
+
+    The daemon serves one connection at a time, so while a session is open the
+    request has to go through it; otherwise a short connection is made.
+    """
+    import json
+    own = session is None or session.poll() is not None
+    client = DaemonClient.connect() if own else session
+    try:
+        if not client.lock.acquire(timeout=timeout):
+            raise DaemonError("Entropy Shield is busy; try again in a moment.")
+        try:
+            if own:
+                client._sock.settimeout(timeout)
+            client.stdin.write(command.encode() + b"\n")
+            client.stdin.flush()
+            for _ in range(500):
+                raw = client.stdout.readline()
+                if not raw:
+                    break
+                line = raw.decode(errors="replace").strip()
+                if line.startswith("[SPLIT] {"):
+                    return json.loads(line[8:])
+                if line == "[ERR] unknown command":
+                    raise DaemonError("The Entropy Shield service is an older version; "
+                                      "restart it.")
+            raise DaemonError("The Entropy Shield service did not answer.")
+        finally:
+            client.lock.release()
+    except (OSError, ValueError) as exc:
+        raise DaemonError(f"No answer from the Entropy Shield service: {exc}")
+    finally:
+        if own:
+            client.close()
+
+
 def daemon_available(path: str = SOCKET_PATH) -> bool:
     """Best-effort check: can we currently open a session to the daemon?"""
     try:

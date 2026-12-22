@@ -107,3 +107,8 @@ post_upgrade() {
     echo "  effect."
     echo ""
 }
+
+post_remove() {
+    # The split tunnel domain list says which sites someone visits.
+    rm -rf /var/lib/entropy-shield
+}

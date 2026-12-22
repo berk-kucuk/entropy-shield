@@ -10,12 +10,16 @@ Item {
     property bool showUptime: true
     property bool showGraph: true
     property color textColor: "#f5f5f5"
+    // A green that reads on the panel's background, dark or light.
+    readonly property color ok: textColor.hslLightness > 0.5 ? "#22c55e" : "#15803d"
     signal clicked()
     signal middleClicked()
 
     readonly property var sources: ({
         "pill": "PillStyle.qml", "minimal": "MinimalStyle.qml", "ring": "RingStyle.qml",
-        "stats": "StatsStyle.qml", "graph": "GraphStyle.qml"
+        "traffic": "TrafficStyle.qml",
+        // names of earlier versions
+        "stats": "TrafficStyle.qml", "graph": "TrafficStyle.qml"
     })
 
     implicitWidth: loader.item ? loader.item.implicitWidth : 26
@@ -32,6 +36,7 @@ Item {
             item.showUptime = Qt.binding(() => view.showUptime)
             item.showGraph = Qt.binding(() => view.showGraph)
             item.textColor = Qt.binding(() => view.textColor)
+            item.ok = Qt.binding(() => view.ok)
         }
     }
 

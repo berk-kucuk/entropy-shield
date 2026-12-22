@@ -11,6 +11,7 @@ from typing import Callable, NamedTuple
 from .config import cfg, cfg_port
 from .platform import firewall_backend
 from .i2p import REDSOCKS_PORT
+from .split import DIRECT_CT_MARK
 
 _LOCAL_NETS = [
     "0.0.0.0/8",
@@ -400,6 +401,9 @@ def _nft_build(use_tor: bool, use_dnscrypt: bool,
                 lines.append(f"        meta skuid {uid} return")  # NAT skip → direct
             for uid in block_uids:
                 lines.append(f"        meta skuid {uid} drop")    # drop in nat = refuse
+            # Split tunneling: connections core.split marked (chosen domains,
+            # apps started outside Tor).  No mark, no exception.
+            lines.append(f"        ct mark 0x{DIRECT_CT_MARK:08x} return")
 
             # DNS redirect before local-net exclusion so queries to 127.0.0.1:53
             # (resolv.conf nameserver) are caught and sent to Tor's DNSPort.
@@ -456,6 +460,7 @@ def _nft_build(use_tor: bool, use_dnscrypt: bool,
             lines.append(f"        meta skuid {uid} return")
         for uid in block_f:
             lines.append(f"        meta skuid {uid} drop")
+        lines.append(f"        ct mark 0x{DIRECT_CT_MARK:08x} return")
         # Packets conntrack cannot place (stray FIN/RST of a flushed
         # connection, …) are never redirected — the transparent-proxy leak the
         # Tor project's TransparentProxy guide warns about.
@@ -540,6 +545,7 @@ def _nft_build(use_tor: bool, use_dnscrypt: bool,
         '        oifname "lo" return',
         "        ip6 daddr ::1 return",        # loopback
         "        ip6 daddr fe80::/10 return",  # link-local (LAN)
+        *([f"        ct mark 0x{DIRECT_CT_MARK:08x} return"] if use_tor else []),
         *_nft_vpn_lines(vpn, 6),
         "        drop",
         "    }",
@@ -603,6 +609,9 @@ class FirewallManager:
         self._use_tor:       bool            = False
         self._rules:         tuple | None    = None   # last apply() args
         self._vpn:           VpnExempt       = _NO_VPN
+        # Domains the desktop's Tor proxy setting must not send to Tor.
+        self.no_proxy:       list[str]       = []
+        self._user_no_proxy: dict[str, str]  = {}     # the user's own exceptions
         # Serialises apply/remove with the watchdog's re-apply.
         self._lock = threading.RLock()
 
@@ -698,6 +707,10 @@ class FirewallManager:
                 self._backend = "iptables"
         self._apply_ipt(use_tor, use_dnscrypt, tor_trans, tor_dns,
                         dns_port, use_i2p, i2p_transparent)
+
+    @property
+    def backend(self) -> str:
+        return self._backend
 
     def rules_intact(self) -> bool:
         """True while our ruleset is still loaded in the kernel."""
@@ -1090,6 +1103,64 @@ class FirewallManager:
         except Exception:
             pass
 
+    def _user_read(self, pw: pwd.struct_passwd, cmd: list[str]) -> str | None:
+        """Output of a command run as the desktop user; None if it failed."""
+        runtime_dir = f"/run/user/{pw.pw_uid}"
+        env = {"HOME": pw.pw_dir, "USER": pw.pw_name, "LOGNAME": pw.pw_name,
+               "XDG_RUNTIME_DIR": runtime_dir,
+               "DBUS_SESSION_BUS_ADDRESS": f"unix:path={runtime_dir}/bus",
+               "PATH": os.environ.get("PATH", "/usr/bin:/bin:/usr/local/bin")}
+        try:
+            r = subprocess.run(["runuser", "-u", pw.pw_name, "--"] + cmd, env=env,
+                               capture_output=True, text=True, timeout=10)
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        return r.stdout.strip() if r.returncode == 0 else None
+
+    # ── split tunneling: proxy exceptions ─────────────────────
+    #
+    # Browsers hand host names to the system SOCKS proxy, i.e. to Tor, before
+    # any connection the firewall could judge is made.  Chosen domains have to
+    # be listed there as exceptions too.  The user's own list is kept and put
+    # back on disconnect.
+
+    def set_no_proxy(self, domains: list[str]) -> None:
+        """The domain list changed while Tor is connected."""
+        if domains != self.no_proxy and self._use_tor:
+            self.no_proxy = list(domains)
+            self._set_tor_proxy(True)
+
+    def _apply_no_proxy(self, pw: pwd.struct_passwd, enable: bool) -> None:
+        domains = self.no_proxy if enable else []
+        if not domains and not self._user_no_proxy:
+            return
+        kwrite = shutil.which("kwriteconfig6") or shutil.which("kwriteconfig5")
+        kread = shutil.which("kreadconfig6") or shutil.which("kreadconfig5")
+        if kwrite and kread:
+            key = ["--file", "kioslaverc", "--group", "Proxy Settings",
+                   "--key", "NoProxyFor"]
+            if "kde" not in self._user_no_proxy:
+                old = self._user_read(pw, [kread, *key])
+                if old is not None:
+                    self._user_no_proxy["kde"] = old
+            if "kde" in self._user_no_proxy:
+                own = self._user_no_proxy["kde"]
+                extra = [x for d in domains for x in (d, "." + d)]
+                self._user_run(pw, [kwrite, *key, ",".join([own] * bool(own) + extra)])
+        if shutil.which("gsettings"):
+            key = ["org.gnome.system.proxy", "ignore-hosts"]
+            if "gnome" not in self._user_no_proxy:
+                old = self._user_read(pw, ["gsettings", "get", *key])
+                if old is not None and old.endswith("]"):
+                    self._user_no_proxy["gnome"] = old
+            if "gnome" in self._user_no_proxy:
+                own = self._user_no_proxy["gnome"].removeprefix("@as ").strip()[1:-1].strip()
+                extra = [f"'{x}'" for d in domains for x in (d, "*." + d)]
+                self._user_run(pw, ["gsettings", "set", *key,
+                                    "[" + ", ".join([own] * bool(own) + extra) + "]"])
+        if not enable:
+            self._user_no_proxy.clear()
+
     def _set_gnome_proxy(self, pw: pwd.struct_passwd, enable: bool) -> None:
         if not shutil.which("gsettings"):
             return
@@ -1191,6 +1262,7 @@ class FirewallManager:
         # socks5h:// for env-var / CLI consumers: hostname goes straight to Tor,
         # no local DNS lookup — required for .onion (RFC 7686 blocks local lookup).
         socks5h_url = f"socks5h://127.0.0.1:{self._tor_socks}"
+        self._apply_no_proxy(pw, enable)
         self._set_gnome_tor_proxy(pw, enable, socks_url)
         self._set_kde_tor_proxy(pw, enable, socks_url)
         self._set_xfce_tor_proxy(pw, enable, socks_url)
@@ -1300,6 +1372,7 @@ class FirewallManager:
         inherits it without needing to restart the login session.  Covers bash,
         zsh (both source /etc/profile.d/*.sh) and fish."""
         if enable:
+            local = ",".join(["localhost", "127.0.0.1", "127.0.0.0/8", "::1", *self.no_proxy])
             sh = (
                 "# Written by entropy-shield — removed on disconnect\n"
                 f'export ALL_PROXY="{socks5h_url}"\n'
@@ -1310,8 +1383,8 @@ class FirewallManager:
                 f'export http_proxy="{socks5h_url}"\n'
                 f'export HTTPS_PROXY="{socks5h_url}"\n'
                 f'export https_proxy="{socks5h_url}"\n'
-                'export NO_PROXY="localhost,127.0.0.1,127.0.0.0/8,::1"\n'
-                'export no_proxy="localhost,127.0.0.1,127.0.0.0/8,::1"\n'
+                f'export NO_PROXY="{local}"\n'
+                f'export no_proxy="{local}"\n'
             )
             fish = (
                 "# Written by entropy-shield — removed on disconnect\n"
@@ -1323,8 +1396,8 @@ class FirewallManager:
                 f'set -gx http_proxy "{socks5h_url}"\n'
                 f'set -gx HTTPS_PROXY "{socks5h_url}"\n'
                 f'set -gx https_proxy "{socks5h_url}"\n'
-                'set -gx NO_PROXY "localhost,127.0.0.1,127.0.0.0/8,::1"\n'
-                'set -gx no_proxy "localhost,127.0.0.1,127.0.0.0/8,::1"\n'
+                f'set -gx NO_PROXY "{local}"\n'
+                f'set -gx no_proxy "{local}"\n'
             )
             try:
                 with open(self._PROFILE_D_SH, "w") as f:

@@ -5,6 +5,7 @@ import QtQuick.Layouts
 import QtQuick.Controls as QQC2
 import org.kde.kirigami as Kirigami
 import org.kde.kcmutils as KCM
+import "strings.js" as Strings
 
 KCM.SimpleKCM {
     id: page
@@ -17,15 +18,15 @@ KCM.SimpleKCM {
     property bool cfg_showUptimeDefault: true
     property bool cfg_showGraphDefault: true
 
-    readonly property bool tr: Qt.locale().name.startsWith("tr")
-    function loc(en, trText) { return tr ? trText : en }
+    function loc(text) { return Strings.tr(text, Qt.locale().name) }
+    // The two styles of earlier versions that became "traffic".
+    readonly property string shown: cfg_style === "stats" || cfg_style === "graph" ? "traffic" : cfg_style
 
     readonly property var styles: [
-        ["pill", loc("Pill", "Hap"), loc("Dot, city, uptime and a small traffic line", "Nokta, şehir, süre ve küçük trafik çizgisi")],
-        ["minimal", loc("Minimal", "Sade"), loc("No background, in the panel's own colours", "Arka plansız, panelin kendi renklerinde")],
-        ["ring", loc("Ring", "Halka"), loc("A round badge whose ring shows the state", "Halkası durumu gösteren yuvarlak rozet")],
-        ["stats", loc("Stats", "İstatistik"), loc("City above, live speeds below", "Üstte şehir, altta canlı hızlar")],
-        ["graph", loc("Graph", "Grafik"), loc("A live traffic graph with the uptime", "Süreyle birlikte canlı trafik grafiği")]
+        ["pill", loc("Pill"), loc("Dot, city, uptime and a small traffic line")],
+        ["minimal", loc("Minimal"), loc("Only the dot, the city and the uptime")],
+        ["ring", loc("Ring"), loc("A round badge whose ring shows the state")],
+        ["traffic", loc("Traffic"), loc("A live traffic line with the speeds")]
     ]
 
     // A sample to draw the previews with: connected, moving traffic.
@@ -36,6 +37,7 @@ KCM.SimpleKCM {
         property string uptime: "1:02:05"
         property real down: 566000
         property real up: 46000
+        function shortRate(b) { return Math.round(b / 1024) + "K" }
         property var downHistory: [120, 300, 250, 600, 420, 380, 700, 520, 450, 900, 610, 566, 480, 530, 620, 580, 700, 566]
     }
 
@@ -44,7 +46,7 @@ KCM.SimpleKCM {
 
         Kirigami.Heading {
             level: 4
-            text: page.loc("Panel style", "Panel görünümü")
+            text: page.loc("Panel style")
         }
 
         GridLayout {
@@ -58,7 +60,7 @@ KCM.SimpleKCM {
                 delegate: Rectangle {
                     id: card
                     required property var modelData
-                    readonly property bool sel: page.cfg_style === modelData[0]
+                    readonly property bool sel: page.shown === modelData[0]
                     Layout.fillWidth: true
                     Layout.preferredWidth: Kirigami.Units.gridUnit * 14
                     implicitHeight: Kirigami.Units.gridUnit * 6.5
@@ -76,7 +78,8 @@ KCM.SimpleKCM {
                         anchors { left: parent.left; right: parent.right; top: parent.top; margins: 8 }
                         height: 44
                         radius: 6
-                        color: "#1b1d21"
+                        // The panel's own colours: the styles follow them.
+                        color: Kirigami.Theme.alternateBackgroundColor
                         CompactView {
                             anchors.centerIn: parent
                             height: 40
@@ -85,7 +88,7 @@ KCM.SimpleKCM {
                             style: card.modelData[0]
                             showUptime: page.cfg_showUptime
                             showGraph: page.cfg_showGraph
-                            textColor: "#eeeeee"
+                            textColor: Kirigami.Theme.textColor
                             enabled: false
                         }
                     }
@@ -122,12 +125,12 @@ KCM.SimpleKCM {
         Kirigami.Separator { Layout.fillWidth: true }
 
         QQC2.CheckBox {
-            text: page.loc("Show how long you have been connected", "Bağlı kalınan süreyi göster")
+            text: page.loc("Show how long you have been connected")
             checked: page.cfg_showUptime
             onToggled: page.cfg_showUptime = checked
         }
         QQC2.CheckBox {
-            text: page.loc("Show the traffic line (Pill style)", "Trafik çizgisini göster (Hap görünümü)")
+            text: page.loc("Show the traffic line (Pill)")
             checked: page.cfg_showGraph
             onToggled: page.cfg_showGraph = checked
         }

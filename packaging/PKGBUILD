@@ -1,7 +1,7 @@
 # Maintainer: Berk Kucuk <berkkucukk@proton.me>
 pkgname=entropy-shield
-pkgver=4.7.0
-pkgrel=4
+pkgver=5.0.0
+pkgrel=1
 pkgdesc="Modern Linux desktop privacy stack — Tor, DNSCrypt, I2P, Onion Server — for Maze Linux"
 arch=('any')
 url="https://github.com/berk-kucuk/entropy-shield"
@@ -85,6 +85,8 @@ EOF
     # Icon — OLED logo, one PNG per hicolor size (rendered from the 1024 master)
     install -Dm644 logos/oled.png \
         "$pkgdir/usr/share/pixmaps/entropy-shield.png"
+    install -Dm644 logos/entropy-shield.svg \
+        "$pkgdir/usr/share/icons/hicolor/scalable/apps/entropy-shield.svg"
     for size in 16 22 24 32 48 64 128 256 512; do
         install -Dm644 "logos/icons/entropy-shield-$size.png" \
             "$pkgdir/usr/share/icons/hicolor/${size}x${size}/apps/entropy-shield.png"

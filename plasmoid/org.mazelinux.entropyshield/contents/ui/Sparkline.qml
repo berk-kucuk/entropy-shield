@@ -7,10 +7,12 @@ Canvas {
     property bool active: true
     property bool fill: true
     property real lineWidth: 1.6
-    property color tint: active ? "#22c55e" : "#3a3a3a"
+    property color ok: "#22c55e"
+    property color tint: active ? ok : Qt.rgba(0.5, 0.5, 0.5, 0.5)
 
     onValuesChanged: requestPaint()
     onActiveChanged: requestPaint()
+    onTintChanged: requestPaint()
     onWidthChanged: requestPaint()
     onHeightChanged: requestPaint()
 

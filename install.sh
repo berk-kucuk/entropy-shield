@@ -116,6 +116,7 @@ _remove_common() {
     for size in "${ICON_SIZES[@]}"; do
         rm -f "$ICON_HICOLOR/${size}x${size}/apps/entropy-shield.png"
     done
+    rm -f  "$ICON_HICOLOR/scalable/apps/entropy-shield.svg"
     rm -f  "$SYSTEMD_SERVICE" "$SUDOERS_FILE"
     ok "Application files removed."
 
@@ -649,6 +650,8 @@ common_install() {
             [[ -f "$sized" ]] || continue
             install -Dm644 "$sized" "$ICON_HICOLOR/${size}x${size}/apps/entropy-shield.png"
         done
+        install -Dm644 "$SCRIPT_DIR/logos/entropy-shield.svg" \
+            "$ICON_HICOLOR/scalable/apps/entropy-shield.svg"
         gtk-update-icon-cache /usr/share/icons/hicolor 2>/dev/null || true
         ok "Icon installed."
     else

@@ -178,10 +178,29 @@ def parse_status(raw: str) -> Status:
         pass
     if state == "error":
         cause = det.get("cause")
-        st.error = cause if isinstance(cause, str) else json.dumps(cause)[:120] if cause else ""
+        if isinstance(cause, dict):       # {"reason": "is_offline", "details": …}
+            cause = cause.get("reason") or json.dumps(cause)[:120]
+        st.error = str(cause or "").replace("_", " ")
         # In the error state Mullvad blocks traffic unless it failed to.
         st.locked_down = not det.get("block_failure")
     return st
+
+
+_STATES = ("connected", "connecting", "disconnecting", "disconnected", "error")
+
+
+def parse_event(raw: str) -> Status | None:
+    """One line of ``listen_command()``.  With --json the CLI also prints new
+    relay lists, settings, devices and versions there, unlabelled; those say
+    nothing about the tunnel, so they are None (one read as an error state
+    once showed "traffic blocked" on a working tunnel)."""
+    try:
+        d = json.loads(raw)
+    except ValueError:
+        return None
+    if not isinstance(d, dict) or d.get("state") not in _STATES:
+        return None
+    return parse_status(raw)
 
 
 def status() -> Status:
@@ -196,7 +215,8 @@ def status() -> Status:
 
 def listen_command() -> list[str]:
     """``mullvad status --json listen``: the current state, then one JSON
-    line per change, for as long as the daemon runs."""
+    line per change, for as long as the daemon runs.  Read it with
+    parse_event(): other events are printed there too."""
     return [CLI, "status", "--json", "listen"]
 
 
@@ -314,7 +334,10 @@ _PING_MS = re.compile(r"time[=<]([\d.]+) ?ms")
 
 
 def ping(ip: str, timeout: float = 1.0) -> float | None:
-    """Round trip to a relay in ms (one ICMP echo, no root), None if no answer."""
+    """Round trip to a relay in ms (one ICMP echo, no root), None if no answer.
+
+    Measured beside the tunnel (``mullvad-exclude``): through it, every relay
+    would also show the way to the present exit and back."""
     try:
         addr = ipaddress.IPv4Address(ip)
     except ValueError:
@@ -322,15 +345,36 @@ def ping(ip: str, timeout: float = 1.0) -> float | None:
     exe = shutil.which("ping")
     if not exe:
         return None
-    try:
-        r = subprocess.run([exe, "-n", "-q", "-c", "1", "-W", str(max(1, round(timeout))),
-                            str(addr)], capture_output=True, text=True, timeout=timeout + 2)
-    except (subprocess.TimeoutExpired, OSError):
-        return None
+    cmd = [exe, "-n", "-q", "-c", "1", "-W", str(max(1, round(timeout))), str(addr)]
+    beside = shutil.which("mullvad-exclude")
+    for argv in ([[beside, *cmd]] if beside else []) + [cmd]:
+        try:
+            r = subprocess.run(argv, capture_output=True, text=True, timeout=timeout + 2)
+        except (subprocess.TimeoutExpired, OSError):
+            return None
+        if r.stdout.strip():
+            break           # ping ran; no output: mullvad-exclude itself failed
     if r.returncode != 0:
         return None
     m = re.search(r"= [\d.]+/([\d.]+)/", r.stdout) or _PING_MS.search(r.stdout)
     return float(m.group(1)) if m else None
+
+
+def nearest_relays(countries: "list[Country]", home, count: int = 16) -> "list[Relay]":
+    """One relay in each of the *count* cities closest to *home* (lon, lat);
+    without a home, one per country."""
+    from core import worldmap
+    if home is None:
+        return [c.cities[0].relays[0] for c in countries if c.cities and c.cities[0].relays]
+    found = []
+    for c in countries:
+        for city in c.cities:
+            at = worldmap.relay_place(city.relays[0].hostname) if city.relays else None
+            if at is not None:
+                found.append((worldmap.distance_km(home, at), city.relays[0].hostname,
+                              city.relays[0]))
+    found.sort(key=lambda f: f[:2])
+    return [r for _d, _h, r in found[:count]] or nearest_relays(countries, None)
 
 
 def ping_many(relays: "list[Relay]", workers: int = 16) -> dict[str, float]:

@@ -1,6 +1,7 @@
 /*
  * The popup: an OLED card with the status, where you come out, how long you
- * have been connected, live traffic, one big connect button and the profiles.
+ * have been connected, live traffic, one big connect button, your Mullvad
+ * locations and the profiles.
  */
 import QtQuick
 import QtQuick.Layouts
@@ -10,7 +11,9 @@ Rectangle {
 
     property var m
     signal toggle()
+    signal reconnect()
     signal profile(string key)
+    signal location(string key)
     signal open()
 
     readonly property bool on: m.conn === "connected"
@@ -76,11 +79,9 @@ Rectangle {
         RowLayout {
             Layout.fillWidth: true
             spacing: 12
-            Item {
-                Layout.preferredWidth: 14; Layout.preferredHeight: 14
-                Layout.alignment: Qt.AlignTop
-                Layout.topMargin: 8
-                StatusDot { anchors.centerIn: parent; size: 12; state_: card.m.conn }
+            DustShield {
+                Layout.preferredWidth: 56; Layout.preferredHeight: 56
+                conn: card.m.conn
             }
             ColumnLayout {
                 spacing: 3
@@ -158,32 +159,126 @@ Rectangle {
             }
         }
 
-        // ── connect ──────────────────────────────────────────────
-        Rectangle {
-            id: btn
+        // ── connect, and reconnect beside it while connected ─────
+        RowLayout {
             Layout.fillWidth: true
-            implicitHeight: 44
-            radius: 12
-            readonly property bool stop: card.on || card.busy || card.m.conn === "blocked"
-            color: !card.m.running ? "#f5f5f5"
-                 : stop ? (btnMouse.containsMouse ? "#1a0b0b" : "#0f0f0f")
-                 : (btnMouse.containsMouse ? "#ffffff" : "#ececec")
-            border.width: stop ? 1 : 0
-            border.color: Qt.rgba(0.94, 0.27, 0.27, btnMouse.containsMouse ? 0.7 : 0.4)
-            Behavior on color { ColorAnimation { duration: 150 } }
-            Text {
-                anchors.centerIn: parent
-                text: !card.m.running ? card.m.t("start", "Start Entropy Shield")
-                     : btn.stop ? card.m.t("disconnect", "Disconnect") : card.m.t("connect", "Connect")
-                color: btn.stop && card.m.running ? "#fca5a5" : "#0a0a0a"
-                font.pixelSize: 14; font.weight: Font.Bold
+            spacing: 8
+            Rectangle {
+                id: btn
+                Layout.fillWidth: true
+                implicitHeight: 44
+                radius: 12
+                readonly property bool stop: card.on || card.busy
+                color: !card.m.running ? "#f5f5f5"
+                     : stop ? (btnMouse.containsMouse ? "#1a0b0b" : "#0f0f0f")
+                     : (btnMouse.containsMouse ? "#ffffff" : "#ececec")
+                border.width: stop ? 1 : 0
+                border.color: Qt.rgba(0.94, 0.27, 0.27, btnMouse.containsMouse ? 0.7 : 0.4)
+                Behavior on color { ColorAnimation { duration: 150 } }
+                Text {
+                    anchors.centerIn: parent
+                    text: !card.m.running ? card.m.t("start", "Start Entropy Shield")
+                         : btn.stop ? card.m.t("disconnect", "Disconnect") : card.m.t("connect", "Connect")
+                    color: btn.stop && card.m.running ? "#fca5a5" : "#0a0a0a"
+                    font.pixelSize: 14; font.weight: Font.Bold
+                }
+                MouseArea {
+                    id: btnMouse
+                    anchors.fill: parent
+                    hoverEnabled: true
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: card.m.running ? card.toggle() : card.open()
+                }
             }
-            MouseArea {
-                id: btnMouse
-                anchors.fill: parent
-                hoverEnabled: true
-                cursorShape: Qt.PointingHandCursor
-                onClicked: card.m.running ? card.toggle() : card.open()
+            Rectangle {
+                visible: card.on
+                implicitWidth: again.implicitWidth + 28
+                implicitHeight: 44
+                radius: 12
+                color: againMouse.containsMouse ? "#1f1f1f" : "#0f0f0f"
+                border.width: 1
+                border.color: Qt.rgba(1, 1, 1, againMouse.containsMouse ? 0.28 : 0.14)
+                Behavior on color { ColorAnimation { duration: 150 } }
+                Text {
+                    id: again
+                    anchors.centerIn: parent
+                    text: card.m.t("reconnect", "Reconnect")
+                    color: "#f5f5f5"
+                    font.pixelSize: 13; font.weight: Font.DemiBold
+                }
+                MouseArea {
+                    id: againMouse
+                    anchors.fill: parent
+                    hoverEnabled: true
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: card.reconnect()
+                }
+            }
+        }
+
+        // ── locations ────────────────────────────────────────────
+        ColumnLayout {
+            visible: card.m.locations.length > 0
+            Layout.fillWidth: true
+            spacing: 7
+            Text {
+                text: card.m.t("location", "Location")
+                color: card.muted
+                font.pixelSize: 11; font.weight: Font.DemiBold
+            }
+            Rectangle {
+                Layout.fillWidth: true
+                implicitHeight: places.implicitHeight + 2
+                radius: 10
+                color: "#0c0c0c"
+                border.width: 1; border.color: card.line
+                Column {
+                    id: places
+                    anchors { left: parent.left; right: parent.right; top: parent.top; margins: 1 }
+                    Repeater {
+                        model: card.m.locations
+                        delegate: Rectangle {
+                            id: place
+                            required property var modelData
+                            required property int index
+                            readonly property string cc: modelData.key.substring(0, 2)
+                            width: places.width; height: 34
+                            radius: 9
+                            color: modelData.current ? "#0f2417" : placeMouse.containsMouse ? "#181818" : "transparent"
+                            RowLayout {
+                                anchors { fill: parent; leftMargin: 11; rightMargin: 11 }
+                                spacing: 10
+                                Text {
+                                    text: String.fromCodePoint(0x1F1E6 + place.cc.charCodeAt(0) - 97,
+                                                               0x1F1E6 + place.cc.charCodeAt(1) - 97)
+                                    font.pixelSize: 14; font.family: "Noto Color Emoji"
+                                }
+                                Text {
+                                    text: place.modelData.name
+                                    color: "#f5f5f5"
+                                    font.pixelSize: 12
+                                    font.weight: place.modelData.current ? Font.Bold : Font.Normal
+                                    elide: Text.ElideRight
+                                    Layout.fillWidth: true
+                                }
+                                Text {
+                                    visible: place.modelData.ms > 0
+                                    text: place.modelData.ms + " ms"
+                                    color: place.modelData.ms < 50 ? "#4ade80"
+                                         : place.modelData.ms < 150 ? "#eab308" : card.muted
+                                    font.pixelSize: 11
+                                }
+                            }
+                            MouseArea {
+                                id: placeMouse
+                                anchors.fill: parent
+                                hoverEnabled: true
+                                cursorShape: Qt.PointingHandCursor
+                                onClicked: card.location(place.modelData.key)
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -193,9 +288,9 @@ Rectangle {
             Layout.fillWidth: true
             spacing: 7
             Text {
-                text: card.m.t("profiles", "Profiles").toUpperCase()
-                color: card.dim
-                font.pixelSize: 10; font.weight: Font.Bold; font.letterSpacing: 1.4
+                text: card.m.t("profiles", "Profiles")
+                color: card.muted
+                font.pixelSize: 11; font.weight: Font.DemiBold
             }
             Rectangle {
                 Layout.fillWidth: true

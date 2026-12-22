@@ -14,11 +14,14 @@ from core import config  # noqa: E402
 
 
 class WorldMapTests(unittest.TestCase):
-    def test_precomputed_mask_matches_polygons(self):
-        cells = list(worldmap._grid(3.0))
-        computed = [c for c, bit in zip(cells, worldmap.compute_mask(3.0)) if bit]
-        worldmap.land_dots.cache_clear()
-        self.assertEqual(list(worldmap.land_dots(3.0)), computed)
+    def test_land_of_a_window_matches_the_polygons(self):
+        dots = worldmap.land_in(-10, 62, 50, 32, 1.5)
+        self.assertTrue(dots)
+        self.assertTrue(all(worldmap.is_land(*d) for d in dots))
+        self.assertTrue(all(-10 <= lon <= 50 and 32 <= lat <= 62 for lon, lat in dots))
+        # The same grid seen through a smaller window: the dots do not shift.
+        inner = worldmap.land_in(0, 55, 30, 40, 1.5)
+        self.assertEqual(set(inner), {d for d in dots if 0 < d[0] < 30 and 40 < d[1] < 55})
 
     def test_land_and_sea(self):
         self.assertTrue(worldmap.is_land(10, 50))       # Germany
@@ -26,11 +29,6 @@ class WorldMapTests(unittest.TestCase):
         self.assertFalse(worldmap.is_land(-30, 30))     # Atlantic
         self.assertFalse(worldmap.is_land(34, 43))      # Black Sea
         self.assertFalse(worldmap.is_land(-85, 59))     # Hudson Bay
-
-    def test_project_is_inside_the_unit_square(self):
-        for lon, lat in ((-180, 90), (180, -90), (0, 0), (29, 41)):
-            x, y = worldmap.project(lon, lat)
-            self.assertTrue(0 <= x <= 1 and 0 <= y <= 1)
 
     def test_iso6709(self):
         lat, lon = worldmap._iso6709("+4101+02858")

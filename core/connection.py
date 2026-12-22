@@ -8,9 +8,10 @@ from .config       import cfg, cfg_port
 from .dnscrypt     import DNSCryptManager
 from .i2p          import I2PManager
 from .onion_server import OnionServerManager
-from .firewall     import FirewallManager
+from .firewall     import FirewallManager, _real_user
 from .mac          import MacRandomizer
 from .platform     import is_nixos
+from .             import split
 
 
 def _resolved_running() -> bool:
@@ -198,7 +199,38 @@ class ConnectionManager:
             )
 
         self._start_watchdog()
+        if use_tor:
+            self.reload_split(cfg().get("split_tunnel", "entropy_domains"))
         self._log("[OK] All selected layers are active.")
+
+    # ── split tunneling ───────────────────────────────────────────────────────
+
+    def reload_split(self, domains: list[str]) -> None:
+        """Send *domains*, and apps started with core.direct, outside Tor.
+
+        Best effort: when it fails they simply stay in Tor.
+        """
+        if not self._layers.get("tor"):
+            return
+        try:
+            if self._fw.backend != "nftables":
+                raise RuntimeError("split tunneling needs nftables")
+            owner = _real_user()
+            ports = [cfg_port("tor", "dns_port"), cfg_port("dnscrypt", "port")]
+            split.manager().enter_entropy(domains, owner[0] if owner else None, ports)
+            self._fw.set_no_proxy(domains)
+            if domains:
+                self._log(f"[SPLIT] {len(domains)} domain(s) go outside Tor, "
+                          "with your real IP address.")
+        except Exception as exc:
+            self._log(f"[SPLIT] Not active, everything stays in Tor: {exc}")
+
+    @staticmethod
+    def _end_split() -> None:
+        try:
+            split.manager().leave_entropy()
+        except Exception:
+            pass
 
     def _rollback(self, use_tor: bool, use_dnscrypt: bool,
                   use_i2p: bool, use_onion_server: bool) -> None:
@@ -209,6 +241,7 @@ class ConnectionManager:
         (e.g. dnscrypt config was modified but service never launched).
         """
         self._stop_watchdog()
+        self._end_split()
         # Restore DNS routing first so resolver is healthy when rules drop.
         # IMPORTANT: _restore_dns() checks self._layers which is empty when
         # a service fails during startup (PHASE 4 — before _layers is
@@ -265,6 +298,7 @@ class ConnectionManager:
 
     def disconnect(self) -> None:
         self._stop_watchdog()
+        self._end_split()
         # ── PHASE 1: restore DNS routing ──────────────────────────────────
         # For Tor-only: resolvectl revert + drop-in removal (resolved running).
         try:

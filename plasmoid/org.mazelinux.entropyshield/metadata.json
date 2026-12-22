@@ -13,7 +13,7 @@
         "Id": "org.mazelinux.entropyshield",
         "License": "MIT",
         "Name": "Entropy Shield",
-        "Version": "2.0",
+        "Version": "3.0",
         "Website": "https://github.com/berk-kucuk/entropy-shield"
     },
     "X-Plasma-API-Minimum-Version": "6.0"

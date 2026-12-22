@@ -4,37 +4,39 @@ Everything here goes through core/mullvad.py, which runs the Mullvad VPN app's
 own CLI.  The panel never blocks the GUI thread: each CLI call runs in a
 _Job thread, and the tunnel state arrives from one long-running
 ``mullvad status --json listen`` (a 2-second poll only if that is missing).
-Starred locations and relay latency are this panel's own additions.  The main window's Connect button drives connect/disconnect; it
-listens to ``status_changed``.  Every other Mullvad setting lives in
-gui/mullvad_settings.py, opened from the panel's header.
+Starred and recent locations, relay latency and the fastest location are this
+panel's own additions.  The main window's Connect button drives
+connect/disconnect; it listens to ``status_changed``.  Every other Mullvad
+setting lives in the settings menu (gui/mullvad_settings.py).
 """
 from __future__ import annotations
 
 import subprocess
 import time
-
 from functools import lru_cache
 
-from PyQt6.QtCore import QRectF, QSize, Qt, QThread, QTimer, QUrl, pyqtSignal
+from PyQt6.QtCore import QRectF, Qt, QThread, QTimer, QUrl, pyqtSignal
 from PyQt6.QtGui import (
-    QColor, QDesktopServices, QFont, QFontDatabase, QGuiApplication, QIcon, QPainter, QPixmap,
+    QDesktopServices, QFont, QFontDatabase, QGuiApplication, QIcon, QPainter, QPixmap,
 )
 from PyQt6.QtWidgets import (
-    QHBoxLayout, QLabel, QLineEdit, QMenu, QPushButton, QSizePolicy, QTreeWidget,
+    QHBoxLayout, QLabel, QLineEdit, QMenu, QPushButton,
     QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
-from core import mullvad
+from core import mullvad, worldmap
 from core.config import cfg
 from gui import icons
 from gui.i18n import _ as _tr
+from gui.location_list import (
+    DATA, FIND, HEADING, MS, SUB, LocationTree,
+)
+from gui.settings_ui import Elided
 from gui.themes import current as theme
 from gui.widgets import GlassPanel
 
-_ROLE = Qt.ItemDataRole.UserRole
-_BASE = Qt.ItemDataRole.UserRole + 1        # the item's text without latency
-
 _EMOJI_FONT = "Noto Color Emoji"
+_RECENT_KEPT, _RECENT_SHOWN = 8, 3       # some may be starred, which hides them
 
 
 @lru_cache(maxsize=None)
@@ -56,27 +58,6 @@ def _flag_icon(code: str) -> QIcon | None:
     f.setPixelSize(15)
     p.setFont(f)
     p.drawText(QRectF(0, 0, w, h), Qt.AlignmentFlag.AlignCenter, flag)
-    p.end()
-    return QIcon(pm)
-
-
-def latency_tier(ms: float) -> str:
-    """'fast' under 50 ms, 'ok' under 150 ms, else 'slow'."""
-    return "fast" if ms < 50 else "ok" if ms < 150 else "slow"
-
-
-@lru_cache(maxsize=None)
-def _dot_icon(tier: str) -> QIcon:
-    rgb = {"fast": (34, 197, 94), "ok": (234, 179, 8)}.get(tier, (239, 68, 68))
-    dpr = QGuiApplication.primaryScreen().devicePixelRatio() if QGuiApplication.primaryScreen() else 1.0
-    pm = QPixmap(int(14 * dpr), int(14 * dpr))
-    pm.setDevicePixelRatio(dpr)
-    pm.fill(Qt.GlobalColor.transparent)
-    p = QPainter(pm)
-    p.setRenderHint(QPainter.RenderHint.Antialiasing)
-    p.setPen(Qt.PenStyle.NoPen)
-    p.setBrush(QColor(*rgb))
-    p.drawEllipse(QRectF(4, 4, 6, 6))
     p.end()
     return QIcon(pm)
 
@@ -113,7 +94,9 @@ class _StatusStream(QThread):
                 line = line.strip()
                 if line.startswith("{"):
                     got = True
-                    self.status.emit(mullvad.parse_status(line))
+                    st = mullvad.parse_event(line)
+                    if st is not None:
+                        self.status.emit(st)
             self._proc.wait()
             if self._stop:
                 return
@@ -273,8 +256,8 @@ class _EmptyState(QWidget):
 class MullvadPanel(GlassPanel):
     status_changed = pyqtSignal(object)      # mullvad.Status
     busy_changed = pyqtSignal(bool)
-    settings_requested = pyqtSignal()
     favorites_changed = pyqtSignal()
+    locations_changed = pyqtSignal()         # quick_locations() may differ now
     leak_test_requested = pyqtSignal()
     tor_browser_requested = pyqtSignal()
     tor_terminal_requested = pyqtSignal()
@@ -292,7 +275,8 @@ class MullvadPanel(GlassPanel):
         self._polling = False                # True once streaming proved impossible
         self._target = "exit"                # which multihop end the list sets
         self._ping: dict[str, float] = {}    # relay hostname → ms
-        self._pinged: set[str] = set()       # country codes measured already
+        self._pinged: set[str] = set()       # places measured already
+        self._measuring = False              # looking for the fastest location
         self._user_disconnect = 0.0          # when the user last asked to disconnect
 
         v = QVBoxLayout(self)
@@ -300,13 +284,12 @@ class MullvadPanel(GlassPanel):
         v.setSpacing(10)
 
         hdr = QHBoxLayout()
-        title = QLabel(_tr("MULLVAD VPN"))
-        title.setObjectName("sectionTitle")
-        self._settings_btn = QPushButton(" " + _tr("Mullvad settings"))
-        self._settings_btn.setObjectName("ghostBtn")
-        self._settings_btn.setIconSize(icons.qsize(14))
-        self._settings_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._settings_btn.clicked.connect(self.settings_requested.emit)
+        hdr.setSpacing(6)
+        self._title = QLabel(_tr("MULLVAD VPN"))    # only while there is no list
+        self._title.setObjectName("sectionTitle")
+        self._loc_lbl = Elided("")
+        self._loc_lbl.setObjectName("layerName")
+        self._loc_lbl.setVisible(False)
         self._leak_btn = QPushButton(" " + _tr("Leak test"))
         self._leak_btn.setObjectName("ghostBtn")
         self._leak_btn.setIconSize(icons.qsize(14))
@@ -315,10 +298,19 @@ class MullvadPanel(GlassPanel):
                                       "all go through Mullvad."))
         self._leak_btn.clicked.connect(self.leak_test_requested.emit)
         self._leak_btn.setEnabled(False)
-        hdr.addWidget(title)
-        hdr.addStretch()
+        hdr.addWidget(self._title, 1)
+        hdr.addWidget(self._loc_lbl, 1)
+        self._target_btns: dict[str, QPushButton] = {}
+        for key, text in (("exit", _tr("Exit")), ("entry", _tr("Entry"))):
+            btn = QPushButton(text)
+            btn.setObjectName("modeBtn")
+            btn.setCheckable(True)
+            btn.setVisible(False)
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.clicked.connect(lambda _c, k=key: self._set_target(k))
+            hdr.addWidget(btn)
+            self._target_btns[key] = btn
         hdr.addWidget(self._leak_btn)
-        hdr.addWidget(self._settings_btn)
         v.addLayout(hdr)
 
         # Not installed / service stopped / logged out.
@@ -367,7 +359,7 @@ class MullvadPanel(GlassPanel):
                 (_tr("Run an app…"), "waypoints",
                  _tr("Run an installed app through Tor, on top of Mullvad."),
                  self.tor_app_requested)):
-            # Light text buttons, like "Leak test" / "Mullvad settings" above.
+            # Light text buttons, like "Leak test" above.
             btn = QPushButton(" " + text)
             btn.setObjectName("ghostBtn")
             btn.setIconSize(icons.qsize(14))
@@ -380,45 +372,22 @@ class MullvadPanel(GlassPanel):
         b.addLayout(tor_row)
 
         # ── location list ─────────────────────────────────────────────────────
-        loc_hdr = QHBoxLayout()
-        loc_hdr.setSpacing(6)
-        self._loc_lbl = QLabel()
-        self._loc_lbl.setObjectName("layerName")
-        loc_hdr.addWidget(self._loc_lbl, 1)
-        self._target_btns: dict[str, QPushButton] = {}
-        for key, text in (("exit", _tr("Exit")), ("entry", _tr("Entry"))):
-            btn = QPushButton(text)
-            btn.setObjectName("modeBtn")
-            btn.setCheckable(True)
-            btn.setCursor(Qt.CursorShape.PointingHandCursor)
-            btn.clicked.connect(lambda _c, k=key: self._set_target(k))
-            loc_hdr.addWidget(btn)
-            self._target_btns[key] = btn
-        b.addLayout(loc_hdr)
-
         self._search = QLineEdit()
         self._search.setPlaceholderText(_tr("Search countries, cities and servers…"))
         self._search.setClearButtonEnabled(True)
         self._search.textChanged.connect(self._filter)
         b.addWidget(self._search)
 
-        self._tree = QTreeWidget()
-        self._tree.setObjectName("locationTree")
-        self._tree.setHeaderHidden(True)
-        self._tree.setRootIsDecorated(True)
-        self._tree.setUniformRowHeights(True)
-        self._tree.setIconSize(QSize(22, 18))
-        self._tree.setAnimated(True)
+        self._tree = LocationTree()
         # The window height is fixed (set by the Entropy layout), so the list
         # takes whatever room is left and scrolls; a tall minimum pushed its
         # bottom edge out of the panel, where it was cut off.
         self._tree.setMinimumHeight(110)
-        self._tree.itemClicked.connect(self._on_item)
+        self._tree.chosen.connect(self._on_item)
+        self._tree.star_clicked.connect(self._on_star)
         self._tree.itemExpanded.connect(self._on_expanded)
         self._tree.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self._tree.customContextMenuRequested.connect(self._context_menu)
-        self._tree.setToolTip(_tr("Right-click a location to star it. Latency is "
-                                  "measured when you open a country."))
         b.addWidget(self._tree, 1)
 
         # Fallback when the CLI cannot stream its status (older Mullvad).
@@ -430,7 +399,6 @@ class MullvadPanel(GlassPanel):
     def activate(self) -> None:
         """Shown: follow the tunnel state and load the account, settings and list."""
         muted = theme()["text_muted"]
-        self._settings_btn.setIcon(icons.icon("settings", muted))
         self._leak_btn.setIcon(icons.icon("shield-check", muted))
         for btn in self._tor_btns:
             btn.setIcon(icons.icon(btn.property("icon_name"), muted))
@@ -510,6 +478,7 @@ class MullvadPanel(GlassPanel):
     # ── connect / disconnect (called by the main window) ──────────────────────
 
     def connect_vpn(self) -> None:
+        self._user_disconnect = 0.0
         self._log("[MULLVAD] Connecting…")
         self._jobs.run(mullvad.connect, lambda _r: self.refresh())
 
@@ -552,6 +521,17 @@ class MullvadPanel(GlassPanel):
     def _on_busy(self, busy: bool) -> None:
         self.busy_changed.emit(busy)
 
+    def _show_list(self, on: bool) -> None:
+        """The account and list, or the page that says why they cannot show."""
+        self._missing.setVisible(not on)
+        self._body.setVisible(on)
+        self._leak_btn.setVisible(on)
+        self._loc_lbl.setVisible(on)
+        self._title.setVisible(not on)
+        if not on:
+            for btn in self._target_btns.values():
+                btn.setVisible(False)
+
     def _show_missing(self, msg: str = "") -> None:
         """Mullvad cannot be used: not installed, or its service is stopped."""
         if not mullvad.available():
@@ -570,10 +550,7 @@ class MullvadPanel(GlassPanel):
                 [(_tr("Copy command"),
                   lambda: QGuiApplication.clipboard().setText(DAEMON_CMD), True),
                  (_tr("Check again"), self.reload, False)])
-        self._missing.setVisible(True)
-        self._body.setVisible(False)
-        self._leak_btn.setVisible(False)
-        self._settings_btn.setVisible(False)
+        self._show_list(False)
 
     def _show_login(self) -> None:
         self._missing.show_state(
@@ -584,10 +561,7 @@ class MullvadPanel(GlassPanel):
              (_tr("Create account"), self._create_account, False),
              (_tr("Buy time"), lambda: QDesktopServices.openUrl(QUrl(ACCOUNT_URL)), False)],
             extra=self._login_row)
-        self._missing.setVisible(True)
-        self._body.setVisible(False)
-        self._leak_btn.setVisible(False)
-        self._settings_btn.setVisible(True)
+        self._show_list(False)
         self._acct_edit.setFocus()
 
     def _create_account(self) -> None:
@@ -604,8 +578,7 @@ class MullvadPanel(GlassPanel):
             if self._missing.kind not in ("missing", "stopped") or self._missing.isHidden():
                 self._show_missing()
         elif self._missing.kind in ("missing", "stopped") and not self._missing.isHidden():
-            self._missing.setVisible(False)
-            self._body.setVisible(True)
+            self._show_list(True)
             self.reload()
         self.status_changed.emit(st)
 
@@ -616,10 +589,7 @@ class MullvadPanel(GlassPanel):
             self._settings = settings
             self._show_login()
             return
-        self._missing.setVisible(False)
-        self._body.setVisible(True)
-        self._leak_btn.setVisible(True)
-        self._settings_btn.setVisible(True)
+        self._show_list(True)
         text = _tr("Account active until {date}", date=acct.expiry.split(" ")[0] or "?")
         if acct.device:
             text += f"  ·  {acct.device}"
@@ -654,43 +624,44 @@ class MullvadPanel(GlassPanel):
         st = self._settings
         current = st.entry if self._target == "entry" else st.location
         where = self._describe(current) or "—"
-        self._loc_lbl.setText(_tr("Entry server: {location}", location=where)
+        self._loc_lbl.set_full(_tr("Entry server: {location}", location=where)
                               if self._target == "entry"
                               else _tr("Location: {location}", location=where))
-        self._tree.clear()
-        bold = QFont(self._tree.font())
-        bold.setBold(True)
+        tree = self._tree
+        open_keys = {it.data(0, DATA) for it in self._items() if it.isExpanded()}
+        scroll = tree.verticalScrollBar().value()
+        tree.clear()
+        favs, recent = self._stored("mullvad_favorites"), self._stored("mullvad_recent")
 
-        def _item(parent, text: str, data: tuple, key: str):
-            if key and key == current:
-                text = f"✓  {text}"
-            it = QTreeWidgetItem(parent, [text])
-            it.setData(0, _ROLE, data)
-            it.setData(0, _BASE, text)
-            if key and key == current:
-                it.setFont(0, bold)
-            return it
+        def _place(key: str) -> None:
+            """A starred or recent location: its city or server, then where."""
+            country, city, host = mullvad.location_parts(key)
+            if host:
+                name, sub = host, self._describe(" ".join(host.split("-")[:2]))
+            else:
+                name, _sep, sub = self._describe(key).partition(", ")
+            tree.add(None, name, ("loc", country, city, host), sub, current=key == current,
+                     star=key in favs, flag=_flag_icon(country or host[:2]))
 
-        favs = [k for k in (cfg().get("mullvad_favorites") or [])
-                if mullvad.valid_location_key(k)]
+        tree.add(None, _tr("Fastest location"), ("fastest",),
+                 _tr("Measuring…") if self._measuring
+                 else _tr("Measures nearby cities and picks the lowest latency"), icon="zap")
         if favs:
-            group = QTreeWidgetItem(self._tree, [_tr("Favorites")])
-            group.setFlags(Qt.ItemFlag.ItemIsEnabled)
+            tree.heading(_tr("FAVORITES"))
             for key in favs:
-                country, city, host = mullvad.location_parts(key)
-                fav = _item(group, f"★  {self._describe(key)}", ("loc", country, city, host), key)
-                flag = _flag_icon(country)
-                if flag is not None and not host:
-                    fav.setIcon(0, flag)
-            group.setExpanded(True)
-
+                _place(key)
+        recent = [k for k in recent if k not in favs][:_RECENT_SHOWN]
+        if recent:
+            tree.heading(_tr("RECENT"))
+            for key in recent:
+                _place(key)
         if self._target == "exit" and st.custom_lists:
-            group = QTreeWidgetItem(self._tree, [_tr("Custom lists")])
-            group.setFlags(Qt.ItemFlag.ItemIsEnabled)
+            tree.heading(_tr("CUSTOM LISTS"))
             for cl in st.custom_lists:
-                _item(group, cl.name, ("list", cl.name), cl.name)
-            group.setExpanded(True)
+                tree.add(None, cl.name, ("list", cl.name), current=cl.name == current,
+                         icon="layers")
 
+        self._all_heading = tree.heading(_tr("ALL COUNTRIES"))
         for c in self._relays:
             cities = []
             for ci in c.cities:
@@ -699,82 +670,161 @@ class MullvadPanel(GlassPanel):
                     cities.append((ci, relays))
             if not cities:
                 continue
-            ci_item = _item(self._tree, c.name, ("loc", c.code, "", ""), c.code)
-            flag = _flag_icon(c.code)
-            if flag is not None:
-                ci_item.setIcon(0, flag)
+            top = tree.add(None, c.name, ("loc", c.code, "", ""),
+                           _tr("1 city") if len(cities) == 1
+                           else _tr("{count} cities", count=len(cities)),
+                           current=c.code == current, star=c.code in favs,
+                           flag=_flag_icon(c.code), find=c.name)
             for ci, relays in cities:
-                ct = _item(ci_item, ci.name, ("loc", c.code, ci.code, ""),
-                           location_key(c.code, ci.code))
+                key = location_key(c.code, ci.code)
+                ct = tree.add(top, ci.name, ("loc", c.code, ci.code, ""),
+                              current=key == current, star=key in favs)
                 for r in relays:
                     owner = _tr("Mullvad-owned") if r.owned else _tr("rented")
-                    _item(ct, f"{r.hostname}   ·   {r.provider}, {owner}",
-                          ("loc", "", "", r.hostname), r.hostname)
+                    tree.add(ct, r.hostname, ("loc", "", "", r.hostname),
+                             f"{r.provider}, {owner}", current=r.hostname == current,
+                             star=r.hostname in favs)
+        for it in self._items():
+            if it.data(0, DATA) in open_keys and it.childCount():
+                it.setExpanded(True)
         self._show_latency()
         self._filter(self._search.text())
+        tree.verticalScrollBar().setValue(scroll)
+        self._measure_shown()
+        self.locations_changed.emit()
+
+    def _items(self):
+        """Every row, parents before children."""
+        todo = [self._tree.topLevelItem(i) for i in range(self._tree.topLevelItemCount())]
+        while todo:
+            it = todo.pop()
+            yield it
+            todo.extend(it.child(i) for i in range(it.childCount()))
+
+    @staticmethod
+    def _stored(name: str) -> list[str]:
+        return [k for k in (cfg().get(name) or []) if mullvad.valid_location_key(k)]
 
     # ── latency ───────────────────────────────────────────────────────────────
+
+    def _relays_of(self, key: str) -> "list[mullvad.Relay]":
+        country, city, host = mullvad.location_parts(key)
+        return [r for c in self._relays for ci in c.cities for r in ci.relays
+                if (r.hostname == host if host
+                    else c.code == country and city in ("", ci.code))]
+
+    def _measure_shown(self) -> None:
+        """Measure the starred, recent and present locations, a few relays each.
+        Not when the user hides Mullvad from the network: pings would show."""
+        if self._settings.obfuscation not in ("", "auto", "automatic", "off"):
+            return
+        todo = []
+        for key in (self._stored("mullvad_favorites")
+                    + self._stored("mullvad_recent")[:_RECENT_SHOWN]):
+            if key not in self._pinged:
+                self._pinged.add(key)
+                todo += self._relays_of(key)[:3]
+        if todo:
+            self._jobs.run(lambda: mullvad.ping_many(todo), self._on_pinged, lambda _e: None)
 
     def _on_expanded(self, item: QTreeWidgetItem) -> None:
         """Opening a country measures its relays once (a few seconds)."""
         if getattr(self, "_filtering", False):
             return                  # opened by the search, not by the user
-        data = item.data(0, _ROLE)
+        data = item.data(0, DATA)
         if not data or data[0] != "loc" or not data[1] or data[2]:
             return
-        code = data[1]
+        code = "all " + data[1]
         if code in self._pinged:
             return
         self._pinged.add(code)
-        relays = [r for c in self._relays if c.code == code
-                  for ci in c.cities for r in ci.relays]
+        relays = self._relays_of(data[1])
         self._jobs.run(lambda: mullvad.ping_many(relays), self._on_pinged,
                        lambda _e: self._pinged.discard(code))
 
     def _on_pinged(self, result: dict) -> None:
         self._ping.update(result or {})
         self._show_latency()
+        self.locations_changed.emit()
 
     def _show_latency(self) -> None:
+        """Relays show their own time, cities and countries their fastest."""
         if not self._ping:
             return
+        best: dict[str, float] = {}
+        for c in self._relays:
+            for ci in c.cities:
+                for r in ci.relays:
+                    ms = self._ping.get(r.hostname)
+                    if ms is not None:
+                        for key in (c.code, location_key(c.code, ci.code), r.hostname):
+                            best[key] = min(ms, best.get(key, ms))
+        for it in self._items():
+            data = it.data(0, DATA)
+            if data and data[0] == "loc":
+                it.setData(0, MS, best.get(location_key(*data[1:])))
 
-        def _walk(item: QTreeWidgetItem) -> float | None:
-            best = None
-            for i in range(item.childCount()):
-                ms = _walk(item.child(i))
-                if ms is not None and (best is None or ms < best):
-                    best = ms
-            data = item.data(0, _ROLE)
-            if data and data[0] == "loc" and data[3]:
-                best = self._ping.get(data[3])
-            base = item.data(0, _BASE)
-            # Cities show their fastest relay, relays their own time.
-            if base is not None and data and data[0] == "loc" and (data[2] or data[3]):
-                item.setText(0, f"{base}   ·   {best:.0f} ms" if best is not None else base)
-                item.setIcon(0, _dot_icon(latency_tier(best)) if best is not None else QIcon())
-            return best
+    def _pick_fastest(self) -> None:
+        if self._measuring or not self._relays:
+            return
+        relays = mullvad.nearest_relays(
+            [mullvad.Country(c.name, c.code, [
+                mullvad.City(ci.name, ci.code, shown) for ci in c.cities
+                if (shown := [r for r in ci.relays if self._relay_shown(r)])])
+             for c in self._relays], worldmap.home())
+        self._set_measuring(True)
 
-        for i in range(self._tree.topLevelItemCount()):
-            _walk(self._tree.topLevelItem(i))
+        def done(result: dict) -> None:
+            self._set_measuring(False)
+            self._on_pinged(result)
+            if not result:
+                self._log("[!] No Mullvad server answered the latency test.")
+                return
+            host = min(result, key=result.get)
+            for c in self._relays:
+                for ci in c.cities:
+                    if any(r.hostname == host for r in ci.relays):
+                        self._log(f"[MULLVAD] Fastest: {ci.name}, {result[host]:.0f} ms.")
+                        self._choose(("loc", c.code, ci.code, ""))
+                        return
+        self._jobs.run(lambda: mullvad.ping_many(relays), done,
+                       lambda err: (self._set_measuring(False),
+                                    self._log(f"[ERR] Mullvad: {err}")))
+
+    def _set_measuring(self, on: bool) -> None:
+        self._measuring = on
+        top = self._tree.topLevelItem(0)
+        if top is not None and top.data(0, DATA) == ("fastest",):
+            top.setData(0, SUB, _tr("Measuring…") if on
+                        else _tr("Measures nearby cities and picks the lowest latency"))
 
     # ── favourites ────────────────────────────────────────────────────────────
 
+    def _on_star(self, item: QTreeWidgetItem) -> None:
+        key = location_key(*item.data(0, DATA)[1:])
+        self._set_favorite(key, key not in self._stored("mullvad_favorites"))
+
     def _context_menu(self, pos) -> None:
         item = self._tree.itemAt(pos)
-        data = item.data(0, _ROLE) if item is not None else None
+        data = item.data(0, DATA) if item is not None else None
         if not data or data[0] != "loc":
             return
-        key = location_key(data[1], data[2], data[3])
-        favs = list(cfg().get("mullvad_favorites") or [])
+        key = location_key(*data[1:])
         menu = QMenu(self)
-        if key in favs:
+        if key in self._stored("mullvad_favorites"):
             act = menu.addAction(_tr("Remove from favorites"))
             act.triggered.connect(lambda: self._set_favorite(key, False))
         else:
             act = menu.addAction(_tr("Add to favorites"))
             act.triggered.connect(lambda: self._set_favorite(key, True))
+        if self._stored("mullvad_recent"):
+            menu.addAction(_tr("Clear recent locations")).triggered.connect(self._clear_recent)
         menu.exec(self._tree.viewport().mapToGlobal(pos))
+
+    def _clear_recent(self) -> None:
+        cfg().set("mullvad_recent", [])
+        cfg().save()
+        self._fill_tree()
 
     def _set_favorite(self, key: str, on: bool) -> None:
         favs = [k for k in (cfg().get("mullvad_favorites") or []) if k != key]
@@ -784,6 +834,22 @@ class MullvadPanel(GlassPanel):
         cfg().save()
         self._fill_tree()
         self.favorites_changed.emit()
+
+    def quick_locations(self, limit: int = 4) -> list[dict]:
+        """What the panel widget offers: the starred locations, then recent ones."""
+        if not self._relays:
+            return []
+        keys = list(dict.fromkeys(self._stored("mullvad_favorites")
+                                  + self._stored("mullvad_recent")))
+        at = self._status.hostname if self._status.state == "connected" else ""
+        here = {at, " ".join(at.split("-")[:2]), at.split("-")[0]} if at else set()
+        out = []
+        for key in keys[:limit]:
+            ms = [self._ping[r.hostname] for r in self._relays_of(key)
+                  if r.hostname in self._ping]
+            out.append({"key": key, "name": self._describe(key).partition(", ")[0],
+                        "ms": round(min(ms)) if ms else 0, "current": key in here})
+        return out
 
     def describe(self, key: str) -> str:
         return self._describe(key)
@@ -809,11 +875,9 @@ class MullvadPanel(GlassPanel):
                 _show_all(item.child(i))
 
         def _walk(item: QTreeWidgetItem) -> bool:
-            own = bool(text) and text in item.text(0).lower()
-            if not text or own:
+            if text in (item.data(0, FIND) or ""):
                 _show_all(item)     # a matching country/city shows all under it
-                if text:
-                    item.setExpanded(False)
+                item.setExpanded(False)
                 return True
             hit = False
             for i in range(item.childCount()):
@@ -822,20 +886,38 @@ class MullvadPanel(GlassPanel):
             item.setExpanded(hit)
             return hit
 
+        tops = [self._tree.topLevelItem(i) for i in range(self._tree.topLevelItemCount())]
+        was, self._searching = getattr(self, "_searching", False), bool(text)
         self._filtering = True
         try:
-            for i in range(self._tree.topLevelItemCount()):
-                top = self._tree.topLevelItem(i)
-                _walk(top)
-                if not text and top.data(0, _ROLE) is None:
-                    top.setExpanded(True)       # the favourites / custom-lists groups
+            if not text:
+                if was:             # back from a search: everything, folded
+                    for top in tops:
+                        _show_all(top)
+                    self._tree.collapseAll()
+                return
+            # Only the countries are searched; the groups above repeat them.
+            countries = False
+            for top in tops:
+                if top.data(0, HEADING):
+                    countries = top is self._all_heading
+                    top.setHidden(True)
+                elif countries:
+                    _walk(top)
+                else:
+                    data = top.data(0, DATA)
+                    top.setHidden(data[0] != "list" or text not in top.data(0, FIND))
         finally:
             self._filtering = False
 
-    def _on_item(self, item: QTreeWidgetItem, _col: int) -> None:
-        data = item.data(0, _ROLE)
-        if not data:
-            return
+    def _on_item(self, item: QTreeWidgetItem) -> None:
+        data = item.data(0, DATA)
+        if data == ("fastest",):
+            self._pick_fastest()
+        elif data:
+            self._choose(data)
+
+    def _choose(self, data: tuple) -> None:
         entry = self._target == "entry"
         if data[0] == "list":
             name = data[1]
@@ -847,6 +929,9 @@ class MullvadPanel(GlassPanel):
             fn = (lambda: mullvad.set_entry_location(country, city, host)) if entry \
                 else (lambda: mullvad.set_location(country, city, host))
             label = location_key(country, city, host)
+            recent = [k for k in self._stored("mullvad_recent") if k != label]
+            cfg().set("mullvad_recent", [label, *recent][:_RECENT_KEPT])
+            cfg().save()
         self._log(f"[MULLVAD] {'Entry' if entry else 'Location'} set to {label}.")
         # Moving while connected reconnects; Mullvad does that itself.
         self._jobs.run(fn, lambda _r: (self.reload_settings(), self.refresh()))

@@ -1,15 +1,16 @@
 /*
  * Entropy Shield — Plasma 6 panel widget.
  *
- * In the panel: one of five styles (pill, minimal, ring, stats, graph), picked
+ * In the panel: one of four styles (pill, minimal, ring, traffic), picked
  * under Configure → Appearance, showing the status, where you come out, how
  * long you have been connected and the traffic.  Its popup holds
- * the status, uptime, live traffic, a connect button and the profiles.
+ * the status, uptime, live traffic, a connect button, your Mullvad locations
+ * and the profiles.
  *
  * It keeps no state of its own:
  *   * it reads the state file the Entropy Shield window writes in the user's
  *     runtime directory ($XDG_RUNTIME_DIR/entropy-shield/state.json), and
- *   * it runs `entropy-shield --toggle / --profile <name> / --show`, which
+ *   * it runs `entropy-shield --toggle / --location <key> / --profile <name> / --show`, which
  *     hand the command to the running window (or start it).
  * The window writes its own translations into the state file, so the widget
  * speaks the app's language.
@@ -35,6 +36,7 @@ PlasmoidItem {
     readonly property string where: running ? (st.where || "") : ""
     readonly property string ip: running && conn === "connected" ? (st.ip || "") : ""
     readonly property string profile: st.profile || ""
+    readonly property var locations: running ? (st.locations || []) : []
     readonly property real down: st.down || 0
     readonly property real up: st.up || 0
     readonly property string modeName: st.mode === "mullvad" ? t("mullvad", "Mullvad VPN")
@@ -67,6 +69,12 @@ PlasmoidItem {
         if (b >= 1048576) return (b / 1048576).toFixed(1) + " MB/s"
         if (b >= 1024) return Math.round(b / 1024) + " KB/s"
         return Math.round(b) + " B/s"
+    }
+
+    function shortRate(b) {
+        if (b >= 1048576) return (b / 1048576).toFixed(1) + "M"
+        if (b >= 1024) return Math.round(b / 1024) + "K"
+        return Math.round(b) + "B"
     }
 
     function ingest(data) {
@@ -128,6 +136,12 @@ PlasmoidItem {
             onTriggered: runner.exec("--toggle")
         },
         PlasmaCore.Action {
+            text: root.t("reconnect", "Reconnect")
+            icon.name: "view-refresh"
+            visible: root.conn === "connected"
+            onTriggered: runner.exec("--reconnect")
+        },
+        PlasmaCore.Action {
             text: root.t("open", "Open Entropy Shield")
             icon.name: "entropy-shield"
             onTriggered: runner.exec("--show")
@@ -155,7 +169,10 @@ PlasmoidItem {
         Layout.minimumHeight: implicitHeight
         Layout.preferredHeight: implicitHeight
         onToggle: runner.exec("--toggle")
+        onReconnect: runner.exec("--reconnect")
         onProfile: (key) => runner.exec("--profile " + key)
+        // The key goes through a shell: only the characters a key can have.
+        onLocation: (key) => { if (/^[a-z0-9][a-z0-9 -]*$/.test(key)) runner.exec("--location '" + key + "'") }
         onOpen: { runner.exec("--show"); root.expanded = false }
     }
 }

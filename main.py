@@ -45,7 +45,8 @@ def _acquire_lock() -> bool:
 
 
 _REMOTE_FLAGS = {"--toggle": "toggle", "--connect": "connect",
-                 "--disconnect": "disconnect", "--show": "show"}
+                 "--disconnect": "disconnect", "--reconnect": "reconnect",
+                 "--show": "show"}
 
 
 def _remote_command() -> str:
@@ -53,6 +54,10 @@ def _remote_command() -> str:
     for flag, cmd in _REMOTE_FLAGS.items():
         if flag in sys.argv:
             return cmd
+    if "--location" in sys.argv:        # a Mullvad location: "se", "se sto", a server
+        i = sys.argv.index("--location")
+        if i + 1 < len(sys.argv):
+            return "location:" + sys.argv[i + 1].strip().lower()
     if "--profile" in sys.argv:
         i = sys.argv.index("--profile")
         if i + 1 < len(sys.argv):
@@ -131,11 +136,11 @@ def main() -> None:
     w = MainWindow()
     # --connect / --toggle with nothing running: start in the tray and connect;
     # --profile: open and apply it.  Give the window a moment to read the state.
-    if not start_hidden and command not in ("connect", "toggle"):
+    if not start_hidden and command not in ("connect", "toggle", "reconnect"):
         w.show()
-    if command in ("connect", "toggle"):
+    if command in ("connect", "toggle", "reconnect"):
         QTimer.singleShot(1500, lambda: w.run_remote_command("connect"))
-    elif command.startswith("profile:"):
+    elif command.startswith(("profile:", "location:")):
         QTimer.singleShot(1500, lambda: w.run_remote_command(command))
     sys.exit(app.exec())
 

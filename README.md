@@ -50,6 +50,7 @@ No more editing `torrc` by hand, writing nftables rules, or restarting systemd s
 - [Features](#features)
 - [Privacy Layers](#privacy-layers)
 - [Run Any App Through Tor](#run-any-app-through-tor)
+- [Split Tunneling](#split-tunneling)
 - [Theme](#theme)
 - [Requirements](#requirements)
 - [Installation](#installation)
@@ -100,7 +101,7 @@ when protected, red when not). Icons: [Lucide](https://lucide.dev) (ISC) and
 | **Connection history** | When and where you were connected, kept only on this computer (0600), one click to clear |
 | **Leak test fixes** | Every failed or warned check offers a fix: reconnect, open DNS settings, open a browser that reports UTC |
 | **Status map** | The status card draws your route on a dotted world map, with a live traffic wave |
-| **KDE panel widget** | Five panel styles (pill, minimal, ring, stats, graph) chosen under Configure → Appearance; its popup gives status, uptime, live traffic, connect and profiles |
+| **KDE panel widget** | Four panel styles (pill, minimal, ring, traffic) in the panel's own colours, chosen under Configure → Appearance; its popup gives status, uptime, live traffic, connect, your starred and recent Mullvad locations, and profiles |
 | **Welcome guide** | First start walks through choosing a mode, layers or the Mullvad login |
 | **Run any app through Tor** | One app at a time, in a network namespace whose only way out is Tor — fail-closed, no root, works without connecting |
 | **Isolated privacy browsers** | A fresh browser that can only reach the internet through Tor; I2P browser pre-configured for I2P |
@@ -110,6 +111,7 @@ when protected, red when not). Icons: [Lucide](https://lucide.dev) (ISC) and
 | **Kill switch** | Emergency disconnect if any privacy service drops unexpectedly |
 | **Auto-reconnect** | Automatically reconnect after a kill-switch event |
 | **Auto-connect on startup** | Connect with saved layer selection at launch |
+| **Split tunneling** | Keep chosen domains (with their subdomains) and apps outside Mullvad or Tor while everything else stays inside |
 | **Per-app routing** | Route specific applications through Tor, direct, or block entirely |
 | **Tor bridge support** | obfs4, meek-azure, snowflake, and manual bridge lines |
 | **Real-time network speed** | Live download/upload bar while connected |
@@ -164,7 +166,7 @@ Starts a built-in **HTTP file server** and publishes it as a Tor hidden service.
 
 Entropy Shield can automatically rotate your Tor identity on a configurable interval without disconnecting.
 
-**Settings → General → Circuit Renewal (min)**
+**Settings → Tor → Circuit Renewal (min)**
 
 | Value | Behaviour |
 |---|---|
@@ -219,6 +221,40 @@ No root and no password: it uses unprivileged user namespaces, and the app still
 The **I2P BROWSER** button still launches Firefox with an isolated profile set to I2P's proxies (`127.0.0.1:4444` / `4447`), while I2P is connected.
 
 > **Note on DNS over HTTPS (DoH):** Browsers with DoH enabled bypass nftables rules since DoH uses port 443. Entropy Shield's privacy browser profiles disable DoH automatically. For your normal browser, disable DoH manually if you rely on DNSCrypt for DNS encryption.
+
+---
+
+## Split Tunneling
+
+Domains and apps can leave outside the tunnel while everything else stays in it.
+
+| | Mullvad mode | Tor |
+|---|---|---|
+| **Domains** | Settings → Split tunneling → Mullvad VPN | Settings → Split tunneling → Tor |
+| **Apps** | Same page (`mullvad-exclude`) | Same page → Launch an app outside Tor |
+
+Mullvad's own app can only exclude apps, not domains. Entropy Shield adds
+domains on top of it, with the firewall marks Mullvad documents in its
+[advanced split tunneling guide](https://mullvad.net/en/help/split-tunneling-with-linux-advanced).
+The root daemon watches the DNS replies that reach this machine; when one is
+for a chosen domain or a subdomain of it, its addresses are let out *before*
+the app receives the reply, so even the first connection goes the right way.
+A change takes effect at once, without reconnecting: open connections to the
+domain are closed so that apps open them again the right way.
+Mullvad's list stays active while the window is closed. DNS lookups themselves
+stay in the tunnel.
+
+What to know before using it:
+
+- An excluded site sees your real IP address, and your provider sees the visit.
+- Exclusion works on addresses. Other sites on the same address, common behind
+  a CDN, go outside as well.
+- A browser with its own DNS over HTTPS hides its lookups; the domain, its
+  `www` name and names already seen still work, other subdomains may not.
+- In Mullvad mode, excluded addresses stay reachable in lockdown mode.
+- Domains need nftables. In Entropy mode the lists apply while Tor is on; with
+  DNSCrypt alone nothing is tunneled, and I2P alone stays closed.
+- If anything here fails, traffic stays in the tunnel.
 
 ---
 
@@ -342,24 +378,26 @@ entropy-shield
 **Rotating your Tor identity:**
 
 - Click **NEW CIRCUIT** at any time to get a new Tor exit node immediately
-- Or set **Settings → General → Circuit Renewal** to rotate automatically every N minutes
+- Or set **Settings → Tor → Circuit Renewal** to rotate automatically every N minutes
 
 **Setting up an Onion Server (.onion hidden service):**
 
-1. Open Settings → **ONION SERVER** tab
+1. Open **Settings → Onion Server**
 2. Set the directory to publish and configure ports
 3. Enable the **ONION SERVER** card (Tor activates automatically)
 4. Click **CONNECT** — your `.onion` address appears in the activity log
 
 **Profiles:** the layers button next to the mode switch, the tray menu and the panel widget all offer Everyday (Mullvad, single hop, lockdown off), Private (Tor + DNSCrypt) and Maximum (Mullvad with multihop, DAITA, quantum-resistant tunnel and lockdown).
 
-**Automation (Settings → Automation):** trusted networks, a new Mullvad IP address on a timer, connection history and the welcome guide. Networks are told apart by their NetworkManager profile, so this needs NetworkManager.
+**Automation (Settings → Automation):** start on login, auto-connect and trusted networks. A new Mullvad IP address on a timer is in Settings → Connection (Mullvad VPN), and the connection history has a page of its own. Networks are told apart by their NetworkManager profile, so this needs NetworkManager.
 
 **Panel widget:** right-click the Plasma panel → *Add Widgets…* → **Entropy Shield**. It reads the state the running app writes to `$XDG_RUNTIME_DIR/entropy-shield/state.json` and sends its commands through the app itself:
 
 ```bash
 entropy-shield --toggle            # connect or disconnect
+entropy-shield --reconnect         # renew the connection (Mullvad: another server)
 entropy-shield --profile maximum   # everyday | private | maximum
+entropy-shield --location "se sto"  # a Mullvad country, city or server; connects
 entropy-shield --status            # JSON: state, mode, location, since
 ```
 
@@ -369,7 +407,7 @@ entropy-shield --status            # JSON: state, mode, location, since
 
 ## Configuration
 
-Settings are stored at `~/.config/entropy-shield/config.json` and editable via the in-app **Settings** panel.
+Settings are stored at `~/.config/entropy-shield/config.json` and editable via the in-app **Settings** menu. It holds every setting, Mullvad's included, on searchable pages, and a change is saved as you make it. When a running layer has to reconnect first, the menu says so and offers the button.
 
 <details>
 <summary>Default configuration</summary>
@@ -427,11 +465,11 @@ The **Entropy layers | Mullvad VPN** switch above the layers chooses who holds
 the network. In Mullvad mode Entropy Shield drives the Mullvad VPN app through
 its own `mullvad` command-line client. The panel lists every country, city and
 server (searchable, with your custom lists, and an Entry/Exit switch for
-multihop). **Mullvad settings** holds the rest of Mullvad's app: auto-connect,
+multihop). The Mullvad VPN pages in **Settings** hold the rest of Mullvad's app: auto-connect,
 lockdown mode, local network sharing, DAITA, multihop, quantum-resistant
 tunnel, IPv6, DNS content blockers and custom DNS, anti-censorship method, IP
-version, MTU, ownership and provider filters, split tunneling (launch an app
-outside the tunnel), and the account (devices, vouchers, beta program, reset).
+version, MTU, ownership and provider filters, split tunneling (apps and
+[domains](#split-tunneling)), and the account (devices, vouchers, beta program, reset).
 Settings are read from Mullvad's own settings file and changed through the
 CLI, so they stay in step with Mullvad's app. The WireGuard tunnel, its
 firewall and DNS are Mullvad's own; Entropy Shield ships no part of Mullvad.
@@ -452,9 +490,17 @@ What Mullvad mode adds on top of Mullvad's own app:
   Mullvad's own am.i.mullvad.net service, plus timezone and hostname. The
   results open in a card; a local timezone is a warning (websites can read
   it), not a leak.
-- **Favorites and latency:** right-click a location to star it; opening a
-  country pings its servers, with a green, amber or red dot by speed. Starred
-  locations are also in the tray menu, one click away.
+- **Reconnects by itself:** when Mullvad stops on an error, Entropy Shield asks it
+  to connect again (after 1, 3, 5… up to 30 seconds) while traffic stays blocked.
+  Your own Disconnect is respected; the Auto-Reconnect switch turns this off.
+- **Locked until installed:** without the Mullvad VPN app this mode shows a lock,
+  which opens by itself once the app is installed.
+- **Favorites, recent locations and latency:** click the star beside a location
+  to keep it at the top; the last few you picked follow. Latency is measured
+  outside the tunnel, for those at once and for a country when you open it.
+  Starred locations are also in the tray menu and the panel widget.
+- **Fastest location:** measures the cities nearest to you (by your time zone)
+  and picks the one with the lowest latency.
 - **Tor over Mullvad:** Tor Browser, a Tor terminal and "Run an app" work in
   Mullvad mode too; their Tor connects through the tunnel (VPN, then Tor).
 - **Apps outside the tunnel at start:** chosen apps start through
@@ -503,7 +549,7 @@ Strict Nodes: on
 
 ### Circuit Renewal
 
-Configure automatic Tor identity rotation in **Settings → General → Circuit Renewal (min)**. Set to `0` to disable; any positive value rotates the circuit every N minutes. A desktop notification confirms each renewal.
+Configure automatic Tor identity rotation in **Settings → Tor → Circuit Renewal (min)**. Set to `0` to disable; any positive value rotates the circuit every N minutes. A desktop notification confirms each renewal.
 
 ### DNSCrypt Server Requirements
 
@@ -549,12 +595,15 @@ entropy-shield/
 │   └── tray_helper.py       # System tray subprocess (runs as real user)
 ├── gui/
 │   ├── main_window.py       # Main window, animated glow border, worker threads, notifications
-│   ├── settings_panel.py    # Slide-in settings overlay
-│   ├── mullvad_panel.py     # Mullvad mode: account and location list
-│   ├── mullvad_settings.py  # Every Mullvad setting (slide-in card)
+│   ├── settings_panel.py    # The settings menu: every page, search, saving
+│   ├── settings_ui.py       # Pages, rows and search the menu is built from
+│   ├── status_card.py       # Status card: dust shield, route map
+│   ├── mullvad_panel.py     # Mullvad mode: account, locations, latency
+│   ├── location_list.py     # How the location list looks and reacts
+│   ├── mullvad_settings.py  # Mullvad's pages in the settings menu
 │   ├── themes.py            # OLED palette + QSS generation
 │   ├── leak_card.py         # Leak test results card
-│   └── widgets.py           # ServiceCard, DustEmblem (animated status), Spinner, ToggleSwitch, NetSpeedBar
+│   └── widgets.py           # LayerRow, GlassPanel, Spinner, ToggleSwitch, NetSpeedGraph
 └── logos/                   # Application icons
 ```
 

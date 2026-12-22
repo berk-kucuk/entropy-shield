@@ -39,6 +39,8 @@ unchanged):
       circuit_info
       panic
       status
+      split_reload        (re-read the caller's split tunnel domains)
+      split_status        → [SPLIT] <json>
 """
 from __future__ import annotations
 import contextlib
@@ -97,6 +99,11 @@ def _startup_heal(log) -> None:
             log(f"[HEAL] Removing stale nftables {fam} table from previous session…")
             _sp.run(["nft", "delete", "table", fam, "entropy-shield"],
                     capture_output=True)
+    try:
+        from core.split import remove_table
+        remove_table()
+    except Exception as exc:
+        log(f"[HEAL] split tunnel cleanup failed: {exc}")
     # The iptables fallback keeps its rules in chains of its own; they survive
     # a crash just like the nft tables do.
     try:
@@ -291,7 +298,7 @@ def _handle_client(conn: socket.socket) -> None:
     # the line protocol the GUI parses.
     log_lock = threading.Lock()
 
-    def _log(msg: str) -> None:
+    def _log(msg: str, journal: bool = True) -> None:
         # Send to the client and to the journal (stdout) simultaneously.
         with log_lock:
             try:
@@ -299,8 +306,9 @@ def _handle_client(conn: socket.socket) -> None:
                 wfile.flush()
             except (BrokenPipeError, ValueError, OSError):
                 pass
-            sys.stdout.write(msg + "\n")
-            sys.stdout.flush()
+            if journal:
+                sys.stdout.write(msg + "\n")
+                sys.stdout.flush()
 
     # The daemon is long-lived and serves one client after another, so the
     # per-client identity must be rebound on EVERY connection — never left over
@@ -447,6 +455,23 @@ def _handle_client(conn: socket.socket) -> None:
                              "layers": getattr(mgr, "_layers", {}) if mgr else {}}
                     _log(f"[STATUS] {json.dumps(state)}")
 
+                # ── split tunneling ───────────────────────────────────────────
+                elif cmd in ("split_reload", "split_status"):
+                    from core import split as _split
+                    try:
+                        if cmd == "split_reload":
+                            # A fresh read used for these lists only: the
+                            # running session keeps the settings it began with.
+                            lists = _config.Config().get("split_tunnel")
+                            _split.manager().set_mullvad(lists["mullvad_domains"])
+                            if mgr is not None and connected:
+                                mgr.reload_split(lists["entropy_domains"])
+                        state = _split.manager().status()
+                    except Exception as exc:
+                        state = {"mode": "", "error": str(exc), "domains": {}}
+                    # Not in the journal: it names the user's domains.
+                    _log(f"[SPLIT] {json.dumps(state)}", journal=False)
+
                 # ── panic ─────────────────────────────────────────────────────
                 elif cmd == "panic":
                     _log("[PANIC] Emergency disconnect…")
@@ -499,6 +524,8 @@ def _force_remove_firewall() -> None:
         # Docker/libvirt NAT, VPN kill switches and the user's own rules.
         from core.firewall import purge_iptables_chains
         purge_iptables_chains()
+        from core import split as _split
+        _split.manager().leave_entropy()
     except Exception:
         pass
 
@@ -516,6 +543,12 @@ def main() -> None:
 
     _journal("[DAEMON] Entropy Shield privileged daemon starting…")
     _startup_heal(_journal)
+
+    from core import split as _split
+    try:
+        _split.manager().start()
+    except Exception as exc:
+        _journal(f"[SPLIT] {exc}")
 
     srv = _setup_socket()
     _journal(f"[DAEMON] Listening on {SOCKET_PATH}")
@@ -553,6 +586,10 @@ def main() -> None:
         try:
             os.unlink(SOCKET_PATH)
         except FileNotFoundError:
+            pass
+        try:
+            _split.manager().stop()
+        except Exception:
             pass
         _journal("[DAEMON] Stopped.")
 
